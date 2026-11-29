@@ -26,3 +26,8 @@
 - スクリーンショット生成: `node tests/screenshot.mjs`
 - 提出用 zip: `./package.sh`
 - アイコン再生成: `python3 icons/generate_icons.py`
+
+## ご要望・不具合報告
+
+- フォーム: https://www.azally.jp/feedback.html
+- または、このリポジトリの Issue でも受け付けています。
