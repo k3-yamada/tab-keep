@@ -1,0 +1,50 @@
+* { box-sizing: border-box; }
+body {
+  width: 400px;
+  margin: 0 auto;
+  padding: 12px;
+  font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif;
+  font-size: 13px;
+  color: #1c2333;
+  background: #f4f5fa;
+}
+h1 { font-size: 15px; margin: 0 0 2px; }
+h2 { font-size: 13px; margin: 14px 0 6px; }
+.summary { margin: 0; color: #556; font-size: 12px; }
+.save-box { display: flex; gap: 6px; margin-top: 10px; }
+.save-box input { flex: 1; padding: 6px 8px; border: 1px solid #c6cbe0; border-radius: 6px; }
+button {
+  padding: 6px 10px; border: 1px solid #4a4fb5; background: #565bd8; color: #fff;
+  border-radius: 6px; cursor: pointer; font-size: 12px;
+}
+button.sub { background: #fff; color: #333a55; border-color: #c6cbe0; }
+button.danger { background: #fff; color: #b3261e; border-color: #e3b3b0; }
+button:disabled { opacity: .45; cursor: default; }
+.message { min-height: 16px; margin: 8px 0 0; color: #205c2e; font-size: 12px; }
+.message.error { color: #b3261e; }
+.search-box { margin-top: 8px; }
+.search-box input { width: 100%; padding: 6px 8px; border: 1px solid #c6cbe0; border-radius: 6px; }
+.search-results { font-size: 12px; margin-top: 4px; }
+.search-results .hit { padding: 3px 0; border-bottom: 1px dashed #dde; word-break: break-all; }
+.list { display: flex; flex-direction: column; gap: 8px; }
+.card { background: #fff; border: 1px solid #dde0f0; border-radius: 8px; padding: 8px 10px; }
+.card .meta { color: #667; font-size: 11px; margin: 2px 0 6px; }
+.card .title-row { display: flex; align-items: center; gap: 6px; }
+.card .name { font-weight: 600; flex: 1; word-break: break-all; }
+.badge {
+  display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px;
+  background: #eef; color: #445; border: 1px solid #ccd;
+}
+.badge.auto { background: #e8f5e9; color: #2e6b34; border-color: #bfe3c4; }
+.badge.internal { background: #fdecea; color: #8c2b26; border-color: #f0c4c1; }
+.card .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.tab-list { margin-top: 8px; border-top: 1px solid #eef; padding-top: 6px; }
+.win-label { font-size: 11px; color: #667; margin: 6px 0 2px; }
+.tab-row { display: flex; align-items: center; gap: 6px; padding: 3px 0; border-bottom: 1px dashed #eef; }
+.tab-row .t { flex: 1; min-width: 0; }
+.tab-row .t .tt { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab-row .t .tu { display: block; color: #889; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab-row .reason { color: #b3261e; font-size: 11px; }
+.rename-input { flex: 1; padding: 4px 6px; border: 1px solid #c6cbe0; border-radius: 6px; }
+.empty { color: #667; }
+footer p { color: #889; font-size: 11px; margin: 12px 0 0; }

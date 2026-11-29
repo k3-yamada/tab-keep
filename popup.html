@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>消えないタブ TabKeep</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <h1>消えないタブ TabKeep</h1>
+  <p id="currentSummary" class="summary">読み込み中…</p>
+</header>
+
+<section class="save-box">
+  <input id="nameInput" type="text" placeholder="スナップショット名 (空欄なら日時)" maxlength="100">
+  <button id="saveBtn" type="button">今のタブを保存</button>
+</section>
+
+<p id="message" class="message" role="status"></p>
+
+<section class="search-box">
+  <input id="searchInput" type="search" placeholder="タイトル・URL・名前で検索">
+  <div id="searchResults" class="search-results"></div>
+</section>
+
+<section>
+  <h2>保存済みスナップショット</h2>
+  <div id="list" class="list"></div>
+  <p id="emptyNote" class="empty" hidden>まだ保存がありません。「今のタブを保存」から作れます。</p>
+</section>
+
+<footer>
+  <p>自動バックアップは最新3件まで保持します。chrome:// などの内部ページは復元できません (一覧で理由を表示します)。</p>
+</footer>
+
+<script src="lib.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

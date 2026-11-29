@@ -1,0 +1,216 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const TabKeep = require('../lib.js');
+
+let passed = 0;
+function test(name, fn) {
+  fn();
+  passed++;
+  console.log('ok -', name);
+}
+
+const win = (tabs, id = 1) => ({ id, tabs });
+
+/* URL 分類 */
+test('classify: https は復元可能', () => {
+  const c = TabKeep.classifyUrl('https://example.com/a');
+  assert.equal(c.restorable, true);
+  assert.equal(c.kind, 'web');
+  assert.equal(c.reason, null);
+});
+
+test('classify: chrome:// は内部ページで理由付き', () => {
+  const c = TabKeep.classifyUrl('chrome://settings/');
+  assert.equal(c.restorable, false);
+  assert.equal(c.kind, 'internal');
+  assert.ok(c.reason.includes('chrome://'));
+});
+
+test('classify: 空URLは missing で理由付き', () => {
+  for (const u of ['', '   ', null, undefined]) {
+    const c = TabKeep.classifyUrl(u);
+    assert.equal(c.restorable, false);
+    assert.equal(c.kind, 'missing');
+    assert.ok(c.reason.length > 0);
+  }
+});
+
+test('classify: about:blank は復元可能、それ以外の about: は内部', () => {
+  assert.equal(TabKeep.classifyUrl('about:blank').restorable, true);
+  assert.equal(TabKeep.classifyUrl('about:config').restorable, false);
+});
+
+test('classify: view-source / devtools / file は復元不可で理由が違う', () => {
+  assert.ok(TabKeep.classifyUrl('view-source:https://example.com').reason.includes('ソース'));
+  assert.ok(TabKeep.classifyUrl('devtools://devtools/bundled/inspector.html').reason.length > 0);
+  assert.ok(TabKeep.classifyUrl('file:///home/user/a.html').reason.includes('file://'));
+});
+
+test('classify: 未知のスキームは理由付きで不可', () => {
+  const c = TabKeep.classifyUrl('webcal://example.com');
+  assert.equal(c.restorable, false);
+  assert.ok(c.reason.includes('webcal:'));
+});
+
+/* シリアライズ */
+test('serialize: ウィンドウとタブの構成を保持する', () => {
+  const s = TabKeep.serializeSession([
+    win([{ url: 'https://a.example/', title: 'A', pinned: true, index: 0 },
+         { url: 'https://b.example/', title: 'B', index: 1 }], 1),
+    win([{ url: 'https://c.example/', title: 'C', index: 0 }], 2),
+  ]);
+  assert.equal(s.windowCount, 2);
+  assert.equal(s.tabCount, 3);
+  assert.equal(s.restorableCount, 3);
+  assert.equal(s.internalCount, 0);
+  assert.equal(s.windows[0].tabs[0].pinned, true);
+});
+
+test('serialize: index 順に並べ替える', () => {
+  const s = TabKeep.serializeSession([win([
+    { url: 'https://b.example/', title: 'B', index: 5 },
+    { url: 'https://a.example/', title: 'A', index: 2 },
+  ])]);
+  assert.equal(s.windows[0].tabs[0].url, 'https://a.example/');
+});
+
+test('serialize: 内部ページは internal フラグと理由を持つ', () => {
+  const s = TabKeep.serializeSession([win([
+    { url: 'chrome://extensions/', title: '拡張機能', index: 0 },
+    { url: 'https://a.example/', title: 'A', index: 1 },
+  ])]);
+  assert.equal(s.internalCount, 1);
+  assert.equal(s.windows[0].tabs[0].internal, true);
+  assert.ok(s.windows[0].tabs[0].reason.length > 0);
+  assert.equal(s.windows[0].tabs[1].internal, false);
+});
+
+test('serialize: 空タイトルは URL で補う', () => {
+  const s = TabKeep.serializeSession([win([{ url: 'https://a.example/', title: '', index: 0 }])]);
+  assert.equal(s.windows[0].tabs[0].title, 'https://a.example/');
+});
+
+test('serialize: タブのないウィンドウと不正な入力を落とす', () => {
+  const s = TabKeep.serializeSession([win([], 1), null, { id: 3 }, win([{ url: 'https://a.example/', index: 0 }], 2)]);
+  assert.equal(s.windowCount, 1);
+  assert.equal(TabKeep.serializeSession(null).tabCount, 0);
+  assert.equal(TabKeep.serializeSession(undefined).windowCount, 0);
+});
+
+/* 復元計画 */
+test('plan: 復元可能なタブだけを開く計画にし、内部は理由付きで skipped', () => {
+  const s = TabKeep.serializeSession([
+    win([{ url: 'https://a.example/', title: 'A', pinned: true, index: 0 },
+         { url: 'chrome://settings/', title: '設定', index: 1 }]),
+    win([{ url: 'chrome://extensions/', title: '拡張', index: 0 }]),
+  ]);
+  const p = TabKeep.buildRestorePlan(s);
+  assert.equal(p.windows.length, 1); // 全部内部のウィンドウは作らない
+  assert.equal(p.openCount, 1);
+  assert.equal(p.windows[0].tabs[0].pinned, true);
+  assert.equal(p.skipCount, 2);
+  assert.ok(p.skipped.every((x) => x.reason && x.reason.length > 0));
+});
+
+test('plan: 重複URLはそのまま両方残る', () => {
+  const s = TabKeep.serializeSession([win([
+    { url: 'https://a.example/', title: 'A1', index: 0 },
+    { url: 'https://a.example/', title: 'A2', index: 1 },
+  ])]);
+  const p = TabKeep.buildRestorePlan(s);
+  assert.equal(p.openCount, 2);
+});
+
+test('plan: 壊れたセッションでも例外を投げず理由を返す', () => {
+  const p = TabKeep.buildRestorePlan(null);
+  assert.equal(p.openCount, 0);
+  assert.equal(p.skipCount, 1);
+  assert.ok(p.skipped[0].reason.includes('壊れて'));
+  const p2 = TabKeep.buildRestorePlan({ windows: [null, { tabs: [null, { url: 'https://a.example/' }] }] });
+  assert.equal(p2.openCount, 1);
+  assert.equal(p2.skipCount, 1);
+});
+
+/* 署名 */
+test('signature: 同じ構成は同じ署名、URLやピンが変わると変わる', () => {
+  const mk = (tabs) => TabKeep.serializeSession([win(tabs)]);
+  const a = mk([{ url: 'https://a.example/', title: 'A', pinned: false, index: 0 }]);
+  const b = mk([{ url: 'https://a.example/', title: 'タイトルだけ変化', pinned: false, index: 0 }]);
+  const c = mk([{ url: 'https://a.example/', title: 'A', pinned: true, index: 0 }]);
+  const d = mk([{ url: 'https://b.example/', title: 'A', pinned: false, index: 0 }]);
+  assert.equal(TabKeep.sessionSignature(a), TabKeep.sessionSignature(b)); // タイトル変化は無視
+  assert.notEqual(TabKeep.sessionSignature(a), TabKeep.sessionSignature(c));
+  assert.notEqual(TabKeep.sessionSignature(a), TabKeep.sessionSignature(d));
+});
+
+/* ローテーション */
+test('prune: 自動バックアップは最新3件、手動は残る', () => {
+  const mk = (id, createdAt, auto) => ({ id, createdAt, auto, session: { windows: [] } });
+  const list = [mk('m1', 100, false), mk('a1', 10, true), mk('a2', 20, true), mk('a3', 30, true), mk('a4', 40, true), mk('m2', 90, false)];
+  const out = TabKeep.pruneSnapshots(list, 3);
+  const autos = out.filter((s) => s.auto).map((s) => s.id);
+  assert.deepEqual(autos, ['a4', 'a3', 'a2']);
+  assert.ok(out.some((s) => s.id === 'm1') && out.some((s) => s.id === 'm2'));
+  assert.equal(out[0].createdAt, 100); // 新しい順
+});
+
+test('prune: 自動が3件以下なら何も落とさない', () => {
+  const mk = (id, createdAt, auto) => ({ id, createdAt, auto, session: { windows: [] } });
+  const out = TabKeep.pruneSnapshots([mk('a1', 1, true), mk('a2', 2, true)], 3);
+  assert.equal(out.length, 2);
+});
+
+/* 検索 */
+test('search: タイトルとURLに部分一致 (大文字小文字を区別しない)', () => {
+  const s = TabKeep.serializeSession([win([
+    { url: 'https://Example.com/Docs', title: '仕様書', index: 0 },
+    { url: 'https://other.example/', title: 'Example Page', index: 1 },
+  ])]);
+  assert.equal(TabKeep.searchTabs(s, 'example').length, 2);
+  assert.equal(TabKeep.searchTabs(s, '仕様').length, 1);
+  assert.equal(TabKeep.searchTabs(s, 'ない').length, 0);
+  assert.equal(TabKeep.searchTabs(s, '  '), null); // 空クエリ
+});
+
+test('search: 全角クエリを NFKC で寄せて一致させる', () => {
+  const s = TabKeep.serializeSession([win([{ url: 'https://a.example/', title: 'ABC テスト', index: 0 }])]);
+  assert.equal(TabKeep.searchTabs(s, 'ＡＢＣ').length, 1);
+});
+
+test('searchInSnapshots: 名前一致とタブ一致を横断する', () => {
+  const snap1 = TabKeep.makeSnapshot([win([{ url: 'https://a.example/', title: 'A', index: 0 }])], { name: '仕事用', createdAt: 1000, id: 's1' });
+  const snap2 = TabKeep.makeSnapshot([win([{ url: 'https://b.example/', title: 'B', index: 0 }])], { name: '趣味', createdAt: 2000, id: 's2' });
+  const r = TabKeep.searchInSnapshots([snap1, snap2], '仕事');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].id, 's1');
+  const r2 = TabKeep.searchInSnapshots([snap1, snap2], 'b.example');
+  assert.equal(r2.length, 1);
+  assert.equal(r2[0].hits.length, 1);
+});
+
+/* 名前・検証 */
+test('sanitizeName: 空は日時名、空白を畳み、100文字で切る', () => {
+  assert.ok(TabKeep.sanitizeName('', 1700000000000).startsWith('セッション '));
+  assert.equal(TabKeep.sanitizeName('  a   b  ', 0), 'a b');
+  assert.equal(TabKeep.sanitizeName('x'.repeat(150), 0).length, 100);
+});
+
+test('makeSnapshot: 形と auto フラグ', () => {
+  const snap = TabKeep.makeSnapshot([win([{ url: 'https://a.example/', index: 0 }])], { createdAt: 123, auto: true, name: '' });
+  assert.equal(snap.auto, true);
+  assert.equal(snap.createdAt, 123);
+  assert.ok(snap.id.length > 0);
+  assert.equal(TabKeep.isValidSnapshot(snap), true);
+  assert.equal(TabKeep.isValidSnapshot({ id: 'x' }), false);
+  assert.equal(TabKeep.isValidSnapshot(null), false);
+});
+
+test('utf8ByteLength: ASCII と日本語と絵文字', () => {
+  assert.equal(TabKeep.utf8ByteLength('abc'), 3);
+  assert.equal(TabKeep.utf8ByteLength('あ'), 3);
+  assert.equal(TabKeep.utf8ByteLength('😀'), 4);
+});
+
+console.log(`\nAll ${passed} tests passed.`);
