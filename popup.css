@@ -47,4 +47,7 @@ button:disabled { opacity: .45; cursor: default; }
 .tab-row .reason { color: #b3261e; font-size: 11px; }
 .rename-input { flex: 1; padding: 4px 6px; border: 1px solid #c6cbe0; border-radius: 6px; }
 .empty { color: #667; }
-footer p { color: #889; font-size: 11px; margin: 12px 0 0; }
+footer p { color: #3d4558; font-size: 11px; margin: 12px 0 0; }
+footer .feedback { margin-top: 6px; }
+footer .feedback a { color: #2f3480; word-break: break-all; }
+.summary[data-testid="last-backup"] { margin-top: 4px; word-break: break-word; }

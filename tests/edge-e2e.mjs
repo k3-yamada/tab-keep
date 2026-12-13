@@ -152,8 +152,21 @@ try {
   await pop.cdp.evaluate(`location.reload()`);
   await waitFor(pop.cdp, `document.querySelectorAll('#list .card').length === 1`);
 
-  /* 3. 復元を実際に実行する */
-  await pop.cdp.evaluate(`[...document.querySelectorAll('#list .card button')].find(b => b.textContent === '復元').click()`);
+  /* 3. 復元を実際に実行する (確認ダイアログは内容を記録して承認する) */
+  await pop.cdp.evaluate(`{
+    window.__restoreConfirmMessage = '';
+    window.confirm = (message) => {
+      window.__restoreConfirmMessage = String(message);
+      return true;
+    };
+    [...document.querySelectorAll('#list .card button')].find(b => b.textContent === '復元').click();
+  }`);
+  const confirmMessage = await pop.cdp.evaluate(`window.__restoreConfirmMessage`);
+  check('復元前にウィンドウ数・タブ数・開けないタブ数を確認する',
+    confirmMessage.includes('ウィンドウ: 1') &&
+    confirmMessage.includes('タブ: 2') &&
+    confirmMessage.includes('開けないタブ: 1'),
+    confirmMessage);
   const restored = await waitFor(pop.cdp, `chrome.tabs.query({}).then(tabs =>
     tabs.some(t => t.url.includes(':${WEB}/x')) && tabs.some(t => t.url.includes(':${WEB}/y')))`, 60);
   check('復元で X/Y ページが実際に開いた', restored);

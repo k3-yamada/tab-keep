@@ -278,6 +278,31 @@ function snapshotBytes(snapshot) {
   try { return utf8ByteLength(JSON.stringify(snapshot)); } catch (e) { return 0; }
 }
 
+/**
+ * 復元前に見せる件数。buildRestorePlan の windows.length / openCount / skipCount と一致させる。
+ * 壊れたデータは tabs 0。
+ */
+function restoreSummary(snapshot) {
+  var session = snapshot && snapshot.session;
+  var plan = buildRestorePlan(session);
+  return {
+    windows: plan.windows.length,
+    tabs: plan.openCount,
+    unrestorable: plan.skipCount
+  };
+}
+
+/**
+ * 最終自動バックアップ時刻の表示文言。
+ * 不正値は「記録なし」を含み数字なし。正常値は formatDateTime(ts) を含む。
+ */
+function lastBackupLabel(ts) {
+  if (ts == null || ts === 0 || typeof ts !== 'number' || !isFinite(ts) || ts < 0) {
+    return '最終自動バックアップ: 記録なし';
+  }
+  return '最終自動バックアップ: ' + formatDateTime(ts);
+}
+
 var api = {
   classifyUrl: classifyUrl,
   serializeSession: serializeSession,
@@ -293,7 +318,9 @@ var api = {
   makeSnapshot: makeSnapshot,
   isValidSnapshot: isValidSnapshot,
   utf8ByteLength: utf8ByteLength,
-  snapshotBytes: snapshotBytes
+  snapshotBytes: snapshotBytes,
+  restoreSummary: restoreSummary,
+  lastBackupLabel: lastBackupLabel
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = api;

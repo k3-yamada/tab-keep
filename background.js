@@ -55,7 +55,12 @@ async function autoSave() {
       return; // 変化なし
     }
     list.push(snap);
-    await chrome.storage.local.set({ snapshots: TabKeep.pruneSnapshots(list, AUTO_KEEP) });
+    var pruned = TabKeep.pruneSnapshots(list, AUTO_KEEP);
+    // 自動バックアップが成功したときだけ最終成功時刻を記録（既存データにキーが無くても捏造しない）
+    await chrome.storage.local.set({
+      snapshots: pruned,
+      lastAutoBackupAt: snap.createdAt
+    });
   } catch (e) {
     // 自動保存の失敗は無言にせず、次回アラームで再試行される (容量超過時はポップアップ側の手動保存でも通知される)
     console.warn('TabKeep autoSave failed:', e && e.message ? e.message : e);

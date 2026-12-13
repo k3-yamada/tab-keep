@@ -57,6 +57,12 @@ async function refreshCurrentSummary() {
     (s.internalCount > 0 ? ' (うち内部ページ ' + s.internalCount + ' 件は復元不可)' : '');
 }
 
+async function refreshLastBackupLabel() {
+  var stored = await chrome.storage.local.get('lastAutoBackupAt');
+  var el = $('lastBackup');
+  if (el) el.textContent = TabKeep.lastBackupLabel(stored.lastAutoBackupAt);
+}
+
 /* ============ 保存 ============ */
 
 $('saveBtn').addEventListener('click', async function () {
@@ -87,6 +93,15 @@ async function restoreSnapshot(snap) {
   var plan = TabKeep.buildRestorePlan(snap.session);
   if (plan.openCount === 0) {
     setMessage('開けるタブがありません。' + plan.skipped.map(function (s) { return s.reason; }).join(' / '), true);
+    return;
+  }
+  var summary = TabKeep.restoreSummary(snap);
+  var confirmMsg =
+    '次の内容で復元します。\n' +
+    'ウィンドウ: ' + summary.windows + ' / タブ: ' + summary.tabs +
+    ' / 開けないタブ: ' + summary.unrestorable + '\nよろしいですか？';
+  if (!window.confirm(confirmMsg)) {
+    setMessage('復元をキャンセルしました。');
     return;
   }
   var opened = 0;
@@ -307,6 +322,7 @@ function startRename(card, snap) {
   try {
     await loadSnapshots();
     await refreshCurrentSummary();
+    await refreshLastBackupLabel();
     render();
   } catch (e) {
     setMessage('読み込みに失敗しました: ' + (e && e.message ? e.message : e), true);

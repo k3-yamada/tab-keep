@@ -104,6 +104,12 @@ try {
     await sleep(200);
   }
 
+  await cdp.evaluate(`{
+    const style = document.createElement('style');
+    style.textContent = 'html{scrollbar-width:none} html::-webkit-scrollbar{display:none}';
+    document.head.appendChild(style);
+  }`);
+
   /* サンプルデータを入れる (架空のタイトルとURL) */
   await cdp.evaluate(`{
     const mk = (tabs) => [{ tabs: tabs.map((t, i) => ({ url: t[0], title: t[1], pinned: !!t[2], index: i })) }];
@@ -111,8 +117,6 @@ try {
     const s1 = TabKeep.makeSnapshot(mk([
       ['https://example.com/report', '月次レポートの集計 - スプレッドシート', true],
       ['https://example.com/mail', '受信トレイ (3) - メール', true],
-      ['https://example.com/docs/spec', '新機能の仕様書 - ドキュメント'],
-      ['https://example.com/news/tech', '技術ニュース - 業界動向まとめ'],
       ['chrome://settings/', '設定'],
     ]), { name: '仕事の続き', createdAt: now - 3600 * 1000, id: 'shot1' });
     const s2 = TabKeep.makeSnapshot(mk([
@@ -124,7 +128,7 @@ try {
       ['https://example.com/docs/spec', '新機能の仕様書 - ドキュメント'],
       ['https://example.com/news/tech', '技術ニュース - 業界動向まとめ'],
     ]), { name: '自動バックアップ', createdAt: now - 600 * 1000, id: 'shot3', auto: true });
-    chrome.storage.local.set({ snapshots: [s1, s2, s3] }).then(() => true);
+    chrome.storage.local.set({ snapshots: [s1, s2, s3], lastAutoBackupAt: now - 600 * 1000 }).then(() => true);
   }`);
   await cdp.evaluate(`location.reload()`);
   for (let i = 0; i < 40; i++) {
@@ -139,6 +143,13 @@ try {
     [...card.querySelectorAll('button')].find(b => b.textContent === 'タブ一覧').click();
   }`);
   await sleep(600);
+  const state = await cdp.evaluate(`({
+    lastBackup: document.getElementById('lastBackup').textContent,
+    scrollHeight: document.documentElement.scrollHeight,
+    footerBottom: document.querySelector('footer').getBoundingClientRect().bottom,
+    feedbackVisible: (() => { const r = document.querySelector('[data-testid="feedback-link"]').getBoundingClientRect(); return r.top >= 0 && r.bottom <= 800; })()
+  })`);
+  console.log('screenshot state:', JSON.stringify(state));
 
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
   const out = path.join(root, 'store-assets', 'screenshot-1.png');
