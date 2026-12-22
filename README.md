@@ -1,5 +1,8 @@
 # 消えないタブ TabKeep
 
+- Chromeウェブストア（無料公開中）: https://chromewebstore.google.com/detail/fdodgjiaadhmgaickabgflhhifcmdefa
+- ご要望・不具合報告: https://www.azally.jp/feedback.html
+
 開いているウィンドウとタブの構成をスナップショットとして保存し、ブラウザを閉じた後でもそのまま復元できる Chrome 拡張機能です。
 
 ## 機能
