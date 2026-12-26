@@ -1,11 +1,13 @@
 /**
- * TabKeep エッジ E2E (改善ループ用)
+ * TabKeep エッジ E2E
  * 狙う端:
  * - service worker が自動保存アラームを登録しているか
+ * - 最終自動バックアップ時刻がポップアップに表示されるか (verify-week1.mjs から統合)
  * - 復元を実際に実行し、ウィンドウ・タブ・ピン留めが再現されるか
  * - ポップアップ表示中に背景側 (自動バックアップ) が保存しても、
  *   ポップアップからの保存で消えないか (競合)
  * - 名前変更で空にすると既定名に戻るか
+ * - アイコンが欠けた壊れた拡張では内蔵拡張を誤選択せず読み込み失敗を検知できるか
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -13,84 +15,14 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { connectNew, connectWs, findChrome, findTabKeepExtension, waitFor, waitJson } from './e2e-helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
+const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
 const PORT = 9343;
+const PORT_BROKEN = 9344;
 const WEB = 8791;
-
-function findChrome() {
-  const candidates = [process.env.CHROME_BIN].filter(Boolean);
-  const pwRoot = path.join(os.homedir(), '.cache', 'ms-playwright');
-  if (fs.existsSync(pwRoot)) {
-    for (const d of fs.readdirSync(pwRoot).sort().reverse()) {
-      if (/^chromium-\d+$/.test(d)) candidates.push(path.join(pwRoot, d, 'chrome-linux', 'chrome'));
-    }
-  }
-  candidates.push('/opt/meta-chromium/chrome', 'google-chrome', 'chromium');
-  for (const c of candidates) if (c.includes('/') && fs.existsSync(c)) return c;
-  return 'chromium';
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function waitJson(url, tries = 50) {
-  for (let i = 0; i < tries; i++) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return await res.json();
-    } catch { /* 起動待ち */ }
-    await sleep(200);
-  }
-  throw new Error('接続できません: ' + url);
-}
-
-class CDP {
-  constructor(ws) {
-    this.ws = ws; this.id = 0; this.pending = new Map();
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(JSON.stringify(msg.error))); else resolve(msg.result);
-      }
-    });
-  }
-  send(method, params = {}) {
-    const id = ++this.id;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async evaluate(expression) {
-    const r = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-    if (r.exceptionDetails) throw new Error('評価エラー: ' + JSON.stringify(r.exceptionDetails).slice(0, 400));
-    return r.result.value;
-  }
-}
-
-async function connectWs(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); });
-  const cdp = new CDP(ws);
-  await cdp.send('Runtime.enable');
-  return { cdp, ws };
-}
-
-async function connectNew(url) {
-  const created = await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' }).then((r) => r.json());
-  return connectWs(created.webSocketDebuggerUrl);
-}
-
-async function waitFor(cdp, expr, tries = 50) {
-  for (let i = 0; i < tries; i++) {
-    try { if (await cdp.evaluate(expr)) return true; } catch { /* 遷移中 */ }
-    await sleep(200);
-  }
-  return false;
-}
 
 /* テスト用 Web ページ (http なら復元可能) */
 const server = http.createServer((req, res) => {
@@ -120,15 +52,11 @@ function check(name, cond, extra = '') {
 try {
   await waitJson(`http://127.0.0.1:${PORT}/json/version`);
 
-  let extId = null;
-  let swTarget = null;
-  for (let i = 0; i < 25 && !extId; i++) {
-    const targets = await waitJson(`http://127.0.0.1:${PORT}/json/list`);
-    swTarget = targets.find((t) => t.type === 'service_worker' && t.url.startsWith('chrome-extension://'));
-    if (swTarget) extId = swTarget.url.split('/')[2];
-    else await sleep(200);
+  const { extId, swTarget } = await findTabKeepExtension(PORT, manifest.name);
+  check('TabKeep の service worker が起動した', !!extId, `expected manifest.name=${manifest.name}`);
+  if (!extId) {
+    throw new Error('TabKeep 拡張を読み込めませんでした');
   }
-  check('service worker が起動した', !!extId);
 
   /* 1. 自動保存アラームが登録されているか (SW の文脈で確認) */
   const sw = await connectWs(swTarget.webSocketDebuggerUrl);
@@ -136,8 +64,8 @@ try {
   check('自動保存アラーム tabkeep-auto-save が登録されている', Array.isArray(alarms) && alarms.includes('tabkeep-auto-save'), JSON.stringify(alarms));
   sw.ws.close();
 
-  /* 2. 復元用スナップショットを storage に種まきし、ポップアップを開く */
-  const pop = await connectNew(`chrome-extension://${extId}/popup.html`);
+  /* 2. 復元用スナップショットと lastAutoBackupAt を storage に種まきし、ポップアップを開く */
+  const pop = await connectNew(PORT, `chrome-extension://${extId}/popup.html`);
   await waitFor(pop.cdp, `document.getElementById('currentSummary').textContent.includes('タブ')`);
   const seed = await pop.cdp.evaluate(`{
     const session = TabKeep.serializeSession([{ tabs: [
@@ -146,11 +74,14 @@ try {
       { url: 'chrome://settings/', title: '設定', pinned: false, index: 2 },
     ] }]);
     const snap = { id: 'seed1', name: '復元テスト', createdAt: Date.now(), auto: false, session };
-    chrome.storage.local.set({ snapshots: [snap] }).then(() => true);
+    chrome.storage.local.set({ snapshots: [snap], lastAutoBackupAt: 1797000000000 }).then(() => true);
   }`);
   check('復元用スナップショットを保存できた', seed === true);
   await pop.cdp.evaluate(`location.reload()`);
   await waitFor(pop.cdp, `document.querySelectorAll('#list .card').length === 1`);
+
+  const lb = await pop.cdp.evaluate(`document.getElementById('lastBackup').textContent`);
+  check('最終自動バックアップ表示', lb.startsWith('最終自動バックアップ: ') && /\d/.test(lb), lb);
 
   /* 3. 復元を実際に実行する (確認ダイアログは内容を記録して承認する) */
   await pop.cdp.evaluate(`{
@@ -215,10 +146,38 @@ try {
   check('名前を空にして保存すると既定名 (セッション 日時) になる', defaulted);
 
   pop.ws.close();
+} catch (err) {
+  if (failed === 0) {
+    failed++;
+    console.log('NG - 予期しないエラー', err && err.message ? err.message : err);
+  }
 } finally {
   chrome.kill('SIGKILL');
   server.close();
   fs.rmSync(profile, { recursive: true, force: true });
+}
+
+/* 6. アイコン欠落で読み込めない複製に対して、内蔵拡張を誤選択せず null を返す */
+const brokenExt = fs.mkdtempSync(path.join(os.tmpdir(), 'tabkeep-broken-ext-'));
+const brokenProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'tabkeep-broken-prof-'));
+fs.cpSync(root, brokenExt, { recursive: true, filter: (src) => !src.includes(`${path.sep}.git`) });
+fs.rmSync(path.join(brokenExt, 'icons', 'icon16.png'), { force: true });
+const brokenChrome = spawn(findChrome(), [
+  '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
+  `--remote-debugging-port=${PORT_BROKEN}`,
+  `--user-data-dir=${brokenProfile}`,
+  `--disable-extensions-except=${brokenExt}`,
+  `--load-extension=${brokenExt}`,
+  'about:blank',
+], { stdio: 'ignore' });
+try {
+  await waitJson(`http://127.0.0.1:${PORT_BROKEN}/json/version`);
+  const res = await findTabKeepExtension(PORT_BROKEN, manifest.name, 8);
+  check('TabKeep を読み込めない場合は内蔵拡張を誤選択せず extId=null を返す', res.extId === null, JSON.stringify(res));
+} finally {
+  brokenChrome.kill('SIGKILL');
+  fs.rmSync(brokenExt, { recursive: true, force: true });
+  fs.rmSync(brokenProfile, { recursive: true, force: true });
 }
 
 console.log(`\nedge-e2e: ${passed} passed, ${failed} failed.`);
