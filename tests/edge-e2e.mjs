@@ -333,6 +333,34 @@ try {
     statusRes.cleared === true,
     JSON.stringify(statusRes));
 
+  /* 12. 10タブ超の段階的復元が service worker 経由で完了する (#12) */
+  const stagedRes = await pop.cdp.evaluate(`(async () => {
+    const tabs = Array.from({ length: 15 }, (_, i) => ({
+      url: 'http://127.0.0.1:${WEB}/batch-' + i,
+      title: 'Batch ' + i,
+      pinned: i === 0,
+      active: i === 12,
+      index: i
+    }));
+    const snap = TabKeep.makeSnapshot([{ tabs }], { id: 'staged1', name: '段階復元テスト', auto: false });
+    window.confirm = () => true;
+    await restoreSnapshot(snap);
+    const msg = document.getElementById('message').textContent;
+    const allTabs = await chrome.tabs.query({});
+    const batchTabs = allTabs.filter((t) => (t.url || t.pendingUrl || '').includes('/batch-'));
+    const activeTab = batchTabs.find((t) => (t.url || t.pendingUrl || '').endsWith('/batch-12'));
+    return {
+      msg,
+      count: batchTabs.length,
+      activeRestored: !!(activeTab && activeTab.active),
+      sameWindow: batchTabs.length === 15 && new Set(batchTabs.map((t) => t.windowId)).size === 1
+    };
+  })()`);
+  check('15タブの段階的復元が service worker 経由で同一ウィンドウに完了し active タブも再現される',
+    stagedRes.count === 15 && stagedRes.sameWindow && stagedRes.activeRestored &&
+    stagedRes.msg.includes('15 件のタブを開きました'),
+    JSON.stringify(stagedRes));
+
   swRace.ws.close();
 
   pop.ws.close();

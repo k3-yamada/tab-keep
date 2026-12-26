@@ -122,71 +122,14 @@ $('saveBtn').addEventListener('click', async function () {
   }
 });
 
+$('nameInput').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    $('saveBtn').click();
+  }
+});
+
 /* ============ 復元 ============ */
-
-function formatTabOpenFailure(tab, err) {
-  var msg = err && err.message ? err.message : String(err);
-  if (String(tab.url || '').toLowerCase().indexOf('file:') === 0) {
-    return 'ローカルファイルを開けませんでした (拡張機能の設定で「ファイルの URL へのアクセスを許可する」を有効にしてください): ' + msg;
-  }
-  return 'タブを開けませんでした: ' + msg;
-}
-
-async function openWindowWithFallback(pw) {
-  var opened = 0;
-  var failed = [];
-  var urls = pw.tabs.map(function (t) { return t.url; });
-  var activeIndex = pw.tabs.findIndex(function (t) { return !!t.active; });
-  try {
-    var win = await chrome.windows.create({ url: urls, focused: false });
-    var tabs = await chrome.tabs.query({ windowId: win.id });
-    tabs.sort(function (a, b) { return a.index - b.index; });
-    for (var j = 0; j < pw.tabs.length; j++) {
-      if (!tabs[j]) continue;
-      var props = {};
-      if (pw.tabs[j].pinned) props.pinned = true;
-      if (j === activeIndex) props.active = true;
-      if (Object.keys(props).length > 0) {
-        try { await chrome.tabs.update(tabs[j].id, props); } catch (_) {}
-      }
-    }
-    return { opened: pw.tabs.length, failed: failed };
-  } catch (_) {
-    // 1件でも開けない URL が混ざっていると windows.create が全体失敗するため、1件ずつ試行する
-  }
-
-  var windowId = null;
-  for (var k = 0; k < pw.tabs.length; k++) {
-    var tab = pw.tabs[k];
-    var shouldActivate = k === activeIndex;
-    try {
-      if (windowId === null) {
-        var createdWin = await chrome.windows.create({ url: tab.url, focused: false });
-        windowId = createdWin.id;
-        var firstTabs = await chrome.tabs.query({ windowId: windowId });
-        if (firstTabs[0]) {
-          var firstProps = {};
-          if (tab.pinned) firstProps.pinned = true;
-          if (shouldActivate) firstProps.active = true;
-          if (Object.keys(firstProps).length > 0) {
-            try { await chrome.tabs.update(firstTabs[0].id, firstProps); } catch (_) {}
-          }
-        }
-      } else {
-        await chrome.tabs.create({
-          windowId: windowId,
-          url: tab.url,
-          pinned: !!tab.pinned,
-          active: shouldActivate
-        });
-      }
-      opened++;
-    } catch (err) {
-      failed.push({ title: tab.title, url: tab.url, reason: formatTabOpenFailure(tab, err) });
-    }
-  }
-  return { opened: opened, failed: failed };
-}
 
 async function restoreSnapshot(snap) {
   var plan = TabKeep.buildRestorePlan(snap.session);
@@ -203,13 +146,19 @@ async function restoreSnapshot(snap) {
     setMessage('復元をキャンセルしました。');
     return;
   }
-  var opened = 0;
-  var failed = [];
-  for (var i = 0; i < plan.windows.length; i++) {
-    var res = await openWindowWithFallback(plan.windows[i]);
-    opened += res.opened;
-    failed = failed.concat(res.failed);
+  var res = null;
+  try {
+    res = await chrome.runtime.sendMessage({ type: 'restorePlan', plan: plan });
+  } catch (e) {
+    setMessage('復元の開始に失敗しました: ' + (e && e.message ? e.message : e), true);
+    return;
   }
+  if (!res || typeof res !== 'object') {
+    setMessage('復元の開始に失敗しました。', true);
+    return;
+  }
+  var opened = typeof res.opened === 'number' ? res.opened : 0;
+  var failed = Array.isArray(res.failed) ? res.failed : [];
   var notes = [];
   if (opened > 0) notes.push(opened + ' 件のタブを開きました');
   var skipAll = plan.skipped.concat(failed);
@@ -237,32 +186,54 @@ async function openSingleTab(tab) {
 
 /* ============ 検索 ============ */
 
-$('searchInput').addEventListener('input', function () {
+function renderSearchResults() {
   var q = $('searchInput').value;
   var box = $('searchResults');
   box.textContent = '';
   var results = TabKeep.searchInSnapshots(snapshots, q);
   if (!results) return;
   if (results.length === 0) {
-    var none = document.createElement('div');
-    none.className = 'hit';
-    none.textContent = '一致するタブはありませんでした。';
+    var none = el('div', 'hit', '一致するタブはありませんでした。');
     box.appendChild(none);
     return;
   }
   results.forEach(function (r) {
-    var head = document.createElement('div');
-    head.className = 'hit';
-    head.textContent = '■ ' + r.name + ' (' + r.hits.length + ' 件一致)';
+    var head = el('div', 'hit-head');
+    head.appendChild(el('span', '', '■ ' + r.name + ' (' + r.hits.length + ' 件一致)'));
+    var showBtn = el('button', 'sub', 'タブ一覧');
+    showBtn.addEventListener('click', function () {
+      expandedId = r.id;
+      render();
+    });
+    head.appendChild(showBtn);
     box.appendChild(head);
     r.hits.slice(0, 20).forEach(function (h) {
-      var row = document.createElement('div');
-      row.className = 'hit';
-      row.textContent = '　' + h.title + ' — ' + h.url + (h.internal ? ' (復元不可: ' + h.reason + ')' : '');
-      box.appendChild(row);
+      var holder = el('div', '');
+      var row = el('div', 'hit-row');
+      var texts = el('div', 't');
+      texts.appendChild(el('span', 'tt', h.title));
+      texts.appendChild(el('span', 'tu', h.url || '(URLなし)'));
+      row.appendChild(texts);
+      if (h.pinned) row.appendChild(el('span', 'badge', 'ピン'));
+      var openBtn = el('button', 'sub', '開く');
+      if (h.internal) {
+        row.appendChild(el('span', 'badge internal', '復元不可'));
+        openBtn.disabled = true;
+        openBtn.title = h.reason || '';
+        row.appendChild(openBtn);
+        holder.appendChild(row);
+        holder.appendChild(el('div', 'hit-row reason', h.reason || ''));
+      } else {
+        openBtn.addEventListener('click', function () { openSingleTab(h); });
+        row.appendChild(openBtn);
+        holder.appendChild(row);
+      }
+      box.appendChild(holder);
     });
   });
-});
+}
+
+$('searchInput').addEventListener('input', renderSearchResults);
 
 /* ============ 一覧描画 ============ */
 
@@ -301,6 +272,7 @@ function render() {
     box.appendChild(clearBtn);
     list.appendChild(box);
   }
+  renderSearchResults();
 }
 
 function renderCard(snap) {
@@ -397,11 +369,25 @@ function renderTabList(snap) {
 function startRename(card, snap) {
   var row = card.querySelector('.title-row');
   row.textContent = '';
+  var inputId = 'rename-' + snap.id;
+  var label = el('label', 'sr-only', 'スナップショットの新しい名前');
+  label.setAttribute('for', inputId);
   var input = el('input', 'rename-input');
+  input.id = inputId;
   input.value = snap.name;
   input.maxLength = 100;
   var ok = el('button', '', '保存');
   var cancel = el('button', 'sub', '取消');
+  input.addEventListener('keydown', function (e) {
+    if (e.isComposing) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      ok.click();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancel.click();
+    }
+  });
   ok.addEventListener('click', async function () {
     var newName = TabKeep.sanitizeName(input.value, snap.createdAt);
     try {
@@ -418,6 +404,7 @@ function startRename(card, snap) {
     render();
   });
   cancel.addEventListener('click', render);
+  row.appendChild(label);
   row.appendChild(input);
   row.appendChild(ok);
   row.appendChild(cancel);

@@ -86,35 +86,56 @@ try {
     plan.skipped.every((s) => s.reason && s.reason.length > 0),
     JSON.stringify(plan).slice(0, 300));
 
-  /* 6. 検索 */
+  /* 6. 検索 (結果から開けること・入力欄 label の存在) */
+  const labelsOk = await pop.cdp.evaluate(`
+    [...document.querySelectorAll('input')].every(el =>
+      el.id && !!document.querySelector('label[for="' + el.id + '"]'))
+  `);
+  check('初期画面の全入力欄に対応する label がある', labelsOk);
   await pop.cdp.evaluate(`{
     const input = document.getElementById('searchInput');
     input.value = 'りんご';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }`);
-  const searchText = await pop.cdp.evaluate(`document.getElementById('searchResults').textContent`);
-  check('検索でタイトル「りんご」が一致する', searchText.includes('りんご') && searchText.includes('E2E保存テスト'), searchText.slice(0, 200));
+  const searchInfo = await pop.cdp.evaluate(`({
+    text: document.getElementById('searchResults').textContent,
+    hasOpenBtn: [...document.querySelectorAll('#searchResults button')].some(b => b.textContent === '開く' && !b.disabled)
+  })`);
+  check('検索でタイトル「りんご」が一致し、開くボタンが有効である',
+    searchInfo.text.includes('りんご') && searchInfo.text.includes('E2E保存テスト') && searchInfo.hasOpenBtn,
+    JSON.stringify(searchInfo).slice(0, 200));
+  const beforeSearchTabs = await pop.cdp.evaluate(`chrome.tabs.query({}).then(ts => ts.length)`);
+  await pop.cdp.evaluate(`[...document.querySelectorAll('#searchResults .hit-row button')].find(b => b.textContent === '開く').click()`);
+  const openedFromSearch = await waitFor(pop.cdp, `chrome.tabs.query({}).then(ts => ts.length > ${beforeSearchTabs})`);
+  check('検索結果の「開く」ボタンからタブを直接開ける', openedFromSearch);
 
   /* 7. タブ一覧の展開 (非対応ページの区別表示) */
   await pop.cdp.evaluate(`[...document.querySelectorAll('#list .card button')].find(b => b.textContent === 'タブ一覧').click()`);
   const listText = await pop.cdp.evaluate(`document.querySelector('#list .card').textContent`);
   check('タブ一覧に復元不可バッジと理由が出る', listText.includes('復元不可') && listText.includes('対応していません'), listText.slice(0, 300));
 
-  /* 8. 名前変更 */
+  /* 8. 名前変更 (label の存在と Enter キー確定) */
   await pop.cdp.evaluate(`[...document.querySelectorAll('#list .card button')].find(b => b.textContent === '名前変更').click()`);
+  const renameLabelOk = await pop.cdp.evaluate(`(() => {
+    const input = document.querySelector('#list .rename-input');
+    return !!(input && input.id && document.querySelector('label[for="' + input.id + '"]'));
+  })()`);
+  check('名前変更の入力欄にも label がある', renameLabelOk);
   await pop.cdp.evaluate(`{
     const input = document.querySelector('#list .rename-input');
     input.value = '改名後の名前';
-    [...document.querySelectorAll('#list .card button')].find(b => b.textContent === '保存').click();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
   }`);
   const renamed = await waitFor(pop.cdp, `document.querySelector('#list .card .name').textContent === '改名後の名前'`);
-  check('名前変更が反映される', renamed);
+  check('名前変更を Enter キーで確定できる', renamed);
 
-  /* 9. 削除 (2段階) */
+  /* 9. 削除 (2段階) と検索結果の自動更新 */
   await pop.cdp.evaluate(`[...document.querySelectorAll('#list .card button')].find(b => b.textContent === '削除').click()`);
   await pop.cdp.evaluate(`[...document.querySelectorAll('#list .card button')].find(b => b.textContent === '本当に削除する').click()`);
   const deleted = await waitFor(pop.cdp, `document.querySelectorAll('#list .card').length === 0`);
   check('削除するとカードが消える', deleted);
+  const searchAfterDelete = await pop.cdp.evaluate(`document.getElementById('searchResults').textContent`);
+  check('削除後に検索結果が自動更新される', searchAfterDelete.includes('一致するタブはありませんでした'), searchAfterDelete);
   const after = await pop.cdp.evaluate(`chrome.storage.local.get('snapshots').then(r => r.snapshots)`);
   check('削除が storage にも反映される', Array.isArray(after) && after.length === 0);
 
