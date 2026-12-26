@@ -172,7 +172,13 @@ check('壊れた snapshot は tabs 0', bad && bad.tabs === 0, JSON.stringify(bad
         update: async () => ({}),
       },
       runtime: {
-        sendMessage: async (msg) => { createdWindows.push(msg); return { opened: 0, failed: [] }; },
+        sendMessage: async (msg) => {
+          if (msg && msg.type === 'getAutoSaveStatus') {
+            return { lastAutoBackupAt: ts, lastAutoCheckAt: ts, lastAutoError: null };
+          }
+          createdWindows.push(msg);
+          return { opened: 0, failed: [] };
+        },
       },
     },
     console: { warn() {}, log() {}, error() {} },

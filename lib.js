@@ -9,28 +9,61 @@ var SCHEMA_VERSION = 1;
 
 /* ============ URL 分類 ============ */
 
-/** 拡張機能からは開けない内部スキームと、その理由 */
+/** 復元に対応していないスキームと、その理由 */
 var INTERNAL_REASONS = {
-  'chrome:': 'ブラウザの内部ページ (chrome://) は拡張機能からは開けません',
-  'chrome-extension:': '拡張機能の内部ページは開けません',
-  'chrome-search:': 'ブラウザの内部ページは開けません',
-  'devtools:': '開発者ツールのページは開けません',
-  'view-source:': 'ページのソース表示は開けません',
-  'about:': 'ブラウザの内部ページ (about:) は開けません',
-  'edge:': 'ブラウザの内部ページは開けません',
-  'brave:': 'ブラウザの内部ページは開けません',
-  'opera:': 'ブラウザの内部ページは開けません',
-  'vivaldi:': 'ブラウザの内部ページは開けません',
-  'file:': 'ローカルファイル (file://) は、拡張機能のファイルアクセス許可がないと開けません',
-  'data:': 'data: URL のページは開けません',
-  'javascript:': 'javascript: URL のページは開けません',
-  'blob:': '一時的な blob: URL のページは開けません'
+  'chrome-extension:': '拡張機能ページ (chrome-extension://) の復元には対応していません',
+  'chrome-search:': 'この内部ページの復元には対応していません',
+  'chrome-untrusted:': 'この内部ページの復元には対応していません',
+  'devtools:': '開発者ツール (devtools://) の復元には対応していません',
+  'about:': 'about: ページの復元には対応していません',
+  'edge:': 'このブラウザ固有ページの復元には対応していません',
+  'brave:': 'このブラウザ固有ページの復元には対応していません',
+  'opera:': 'このブラウザ固有ページの復元には対応していません',
+  'vivaldi:': 'このブラウザ固有ページの復元には対応していません',
+  'data:': '安全のため data: URL の復元には対応していません',
+  'javascript:': '安全のため javascript: URL の復元には対応していません',
+  'blob:': '一時的な blob: URL は保存後に無効になるため対応していません'
+};
+
+/** chrome.windows.create / tabs.create で復元できる主要な chrome:// ホスト */
+var RESTORABLE_CHROME_HOSTS = {
+  settings: true,
+  extensions: true,
+  history: true,
+  bookmarks: true,
+  downloads: true,
+  newtab: true,
+  flags: true,
+  version: true,
+  'password-manager': true,
+  'whats-new': true,
+  inspect: true,
+  policy: true,
+  system: true,
+  components: true,
+  crashes: true,
+  'net-internals': true,
+  gpu: true,
+  'chrome-urls': true,
+  about: true,
+  credits: true,
+  terms: true,
+  help: true,
+  apps: true,
+  management: true,
+  dino: true,
+  accessibility: true,
+  'media-internals': true,
+  'serviceworker-internals': true,
+  'sync-internals': true,
+  'webrtc-internals': true
 };
 
 /**
  * URL を分類する。
  * 戻り値: { restorable: boolean, kind: 'web'|'internal'|'missing', reason: string|null }
- * about:blank だけは chrome.tabs.create で開けるため復元可能として扱う。
+ * http/https、about:blank、file://、主要 chrome://、view-source:http(s) を復元対象とし、
+ * 安全上除外するスキームや非対応スキームは理由付きで除外する。
  */
 function classifyUrl(url) {
   if (url == null || String(url).trim() === '') {
@@ -46,23 +79,43 @@ function classifyUrl(url) {
   }
   var m = u.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)/);
   if (!m) {
-    return { restorable: false, kind: 'internal', reason: 'URLの形式が不正なため開けません' };
+    return { restorable: false, kind: 'internal', reason: 'URLの形式が不正なため対応していません' };
   }
   var scheme = m[1].toLowerCase();
-  if (scheme === 'http:' || scheme === 'https:') {
+  if (scheme === 'http:' || scheme === 'https:' || scheme === 'file:') {
     return { restorable: true, kind: 'web', reason: null };
+  }
+  if (scheme === 'chrome:') {
+    var cm = u.match(/^chrome:\/\/([^/?#]+)/i);
+    var host = cm ? cm[1].toLowerCase() : '';
+    if (Object.prototype.hasOwnProperty.call(RESTORABLE_CHROME_HOSTS, host)) {
+      return { restorable: true, kind: 'web', reason: null };
+    }
+    return { restorable: false, kind: 'internal', reason: 'この内部ページ (chrome://) の復元には対応していません' };
+  }
+  if (scheme === 'view-source:') {
+    var inner = u.slice('view-source:'.length).trim();
+    if (/^https?:\/\//i.test(inner)) {
+      return { restorable: true, kind: 'web', reason: null };
+    }
+    return { restorable: false, kind: 'internal', reason: 'この view-source: ページの復元には対応していません' };
   }
   if (Object.prototype.hasOwnProperty.call(INTERNAL_REASONS, scheme)) {
     return { restorable: false, kind: 'internal', reason: INTERNAL_REASONS[scheme] };
   }
-  return { restorable: false, kind: 'internal', reason: '対応していない形式 (' + scheme + ') のページは開けません' };
+  return { restorable: false, kind: 'internal', reason: '対応していない形式 (' + scheme + ') のページです' };
 }
 
 /* ============ セッションのシリアライズ ============ */
 
 function normalizeTab(raw) {
   raw = raw || {};
-  var url = raw.url == null ? '' : String(raw.url);
+  var rawUrl = raw.url == null ? '' : String(raw.url).trim();
+  var pendingUrl = raw.pendingUrl == null ? '' : String(raw.pendingUrl).trim();
+  var url = rawUrl;
+  if ((!url || url === 'about:blank') && pendingUrl) {
+    url = pendingUrl;
+  }
   var cls = classifyUrl(url);
   var title = raw.title == null ? '' : String(raw.title).trim();
   if (!title) title = cls.kind === 'missing' ? '(タイトルなし)' : (url || '(タイトルなし)');
@@ -134,7 +187,12 @@ function buildRestorePlan(session) {
       }
       var cls = classifyUrl(t.url);
       if (cls.restorable) {
-        openTabs.push({ url: String(t.url), pinned: !!t.pinned, title: t.title ? String(t.title) : String(t.url) });
+        openTabs.push({
+          url: String(t.url),
+          pinned: !!t.pinned,
+          active: !!t.active,
+          title: t.title ? String(t.title) : String(t.url)
+        });
       } else {
         plan.skipped.push({
           title: t.title ? String(t.title) : '(タイトルなし)',
@@ -376,6 +434,10 @@ function restoreSummary(snapshot) {
   };
 }
 
+function isValidTimestamp(ts) {
+  return typeof ts === 'number' && isFinite(ts) && ts > 0;
+}
+
 /**
  * 最終自動バックアップ時刻の表示文言。
  * 不正値は「記録なし」を含み数字なし。正常値は formatDateTime(ts) を含む。
@@ -385,6 +447,35 @@ function lastBackupLabel(ts) {
     return '最終自動バックアップ: 記録なし';
   }
   return '最終自動バックアップ: ' + formatDateTime(ts);
+}
+
+/**
+ * 自動バックアップの最終成功時刻・最終確認時刻・直近エラーを表示用文字列にまとめる。
+ */
+function formatAutoBackupStatus(status) {
+  status = status || {};
+  var backupAt = status.lastAutoBackupAt;
+  var checkAt = status.lastAutoCheckAt;
+  var err = status.lastAutoError;
+
+  var label = lastBackupLabel(backupAt);
+  if (isValidTimestamp(checkAt)) {
+    label += ' (最終確認: ' + formatDateTime(checkAt) + ')';
+  }
+
+  var errorText = '';
+  if (err && typeof err === 'object' && err.message) {
+    var msg = String(err.message);
+    var hint = /quota|exceeded|full/i.test(msg)
+      ? ' (保存容量が不足しています。不要なスナップショットを削除してください)'
+      : '';
+    var prefix = isValidTimestamp(err.at)
+      ? '自動保存に失敗しました (' + formatDateTime(err.at) + '): '
+      : '自動保存に失敗しました: ';
+    errorText = prefix + msg + hint;
+  }
+
+  return { label: label, errorText: errorText };
 }
 
 var api = {
@@ -408,7 +499,8 @@ var api = {
   utf8ByteLength: utf8ByteLength,
   snapshotBytes: snapshotBytes,
   restoreSummary: restoreSummary,
-  lastBackupLabel: lastBackupLabel
+  lastBackupLabel: lastBackupLabel,
+  formatAutoBackupStatus: formatAutoBackupStatus
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = api;

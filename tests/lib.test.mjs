@@ -21,11 +21,28 @@ test('classify: https は復元可能', () => {
   assert.equal(c.reason, null);
 });
 
-test('classify: chrome:// は内部ページで理由付き', () => {
-  const c = TabKeep.classifyUrl('chrome://settings/');
-  assert.equal(c.restorable, false);
-  assert.equal(c.kind, 'internal');
-  assert.ok(c.reason.includes('chrome://'));
+test('classify: 主要 chrome:// と file:// と view-source:http(s) は復元可能', () => {
+  for (const u of [
+    'chrome://settings/',
+    'chrome://history/',
+    'chrome://extensions/',
+    'chrome://newtab/',
+    'file:///home/user/a.html',
+    'view-source:https://example.com/',
+  ]) {
+    const c = TabKeep.classifyUrl(u);
+    assert.equal(c.restorable, true, u);
+    assert.equal(c.kind, 'web', u);
+  }
+});
+
+test('classify: 非対応 chrome:// や安全除外スキームは理由付きで不可', () => {
+  assert.equal(TabKeep.classifyUrl('chrome://quit/').restorable, false);
+  assert.ok(TabKeep.classifyUrl('chrome://quit/').reason.includes('対応していません'));
+  assert.ok(TabKeep.classifyUrl('devtools://devtools/bundled/inspector.html').reason.includes('対応していません'));
+  assert.ok(TabKeep.classifyUrl('javascript:void(0)').reason.includes('対応していません'));
+  assert.ok(TabKeep.classifyUrl('data:text/html,hi').reason.includes('対応していません'));
+  assert.ok(TabKeep.classifyUrl('view-source:javascript:alert(1)').reason.includes('対応していません'));
 });
 
 test('classify: 空URLは missing で理由付き', () => {
@@ -37,15 +54,9 @@ test('classify: 空URLは missing で理由付き', () => {
   }
 });
 
-test('classify: about:blank は復元可能、それ以外の about: は内部', () => {
+test('classify: about:blank は復元可能、それ以外の about: は非対応', () => {
   assert.equal(TabKeep.classifyUrl('about:blank').restorable, true);
   assert.equal(TabKeep.classifyUrl('about:config').restorable, false);
-});
-
-test('classify: view-source / devtools / file は復元不可で理由が違う', () => {
-  assert.ok(TabKeep.classifyUrl('view-source:https://example.com').reason.includes('ソース'));
-  assert.ok(TabKeep.classifyUrl('devtools://devtools/bundled/inspector.html').reason.length > 0);
-  assert.ok(TabKeep.classifyUrl('file:///home/user/a.html').reason.includes('file://'));
 });
 
 test('classify: 未知のスキームは理由付きで不可', () => {
@@ -57,8 +68,8 @@ test('classify: 未知のスキームは理由付きで不可', () => {
 /* シリアライズ */
 test('serialize: ウィンドウとタブの構成を保持する', () => {
   const s = TabKeep.serializeSession([
-    win([{ url: 'https://a.example/', title: 'A', pinned: true, index: 0 },
-         { url: 'https://b.example/', title: 'B', index: 1 }], 1),
+    win([{ url: 'https://a.example/', title: 'A', pinned: true, active: false, index: 0 },
+         { url: 'https://b.example/', title: 'B', active: true, index: 1 }], 1),
     win([{ url: 'https://c.example/', title: 'C', index: 0 }], 2),
   ]);
   assert.equal(s.windowCount, 2);
@@ -66,6 +77,17 @@ test('serialize: ウィンドウとタブの構成を保持する', () => {
   assert.equal(s.restorableCount, 3);
   assert.equal(s.internalCount, 0);
   assert.equal(s.windows[0].tabs[0].pinned, true);
+  assert.equal(s.windows[0].tabs[1].active, true);
+});
+
+test('serialize: 読み込み中タブは pendingUrl を使う', () => {
+  const s = TabKeep.serializeSession([win([
+    { url: '', pendingUrl: 'https://slow.example/page', title: '読み込み中', index: 0 },
+    { url: 'about:blank', pendingUrl: 'https://next.example/', title: '', index: 1 },
+  ])]);
+  assert.equal(s.windows[0].tabs[0].url, 'https://slow.example/page');
+  assert.equal(s.windows[0].tabs[0].internal, false);
+  assert.equal(s.windows[0].tabs[1].url, 'https://next.example/');
 });
 
 test('serialize: index 順に並べ替える', () => {
@@ -76,9 +98,9 @@ test('serialize: index 順に並べ替える', () => {
   assert.equal(s.windows[0].tabs[0].url, 'https://a.example/');
 });
 
-test('serialize: 内部ページは internal フラグと理由を持つ', () => {
+test('serialize: 非対応ページは internal フラグと理由を持つ', () => {
   const s = TabKeep.serializeSession([win([
-    { url: 'chrome://extensions/', title: '拡張機能', index: 0 },
+    { url: 'devtools://devtools/bundled/inspector.html', title: 'DevTools', index: 0 },
     { url: 'https://a.example/', title: 'A', index: 1 },
   ])]);
   assert.equal(s.internalCount, 1);
@@ -100,16 +122,18 @@ test('serialize: タブのないウィンドウと不正な入力を落とす', 
 });
 
 /* 復元計画 */
-test('plan: 復元可能なタブだけを開く計画にし、内部は理由付きで skipped', () => {
+test('plan: 復元可能なタブだけを開く計画にし、非対応は理由付きで skipped (active 保持)', () => {
   const s = TabKeep.serializeSession([
-    win([{ url: 'https://a.example/', title: 'A', pinned: true, index: 0 },
-         { url: 'chrome://settings/', title: '設定', index: 1 }]),
-    win([{ url: 'chrome://extensions/', title: '拡張', index: 0 }]),
+    win([{ url: 'https://a.example/', title: 'A', pinned: true, active: false, index: 0 },
+         { url: 'chrome://settings/', title: '設定', active: true, index: 1 },
+         { url: 'devtools://devtools/bundled/inspector.html', title: 'DevTools', index: 2 }]),
+    win([{ url: 'javascript:void(0)', title: 'JS', index: 0 }]),
   ]);
   const p = TabKeep.buildRestorePlan(s);
-  assert.equal(p.windows.length, 1); // 全部内部のウィンドウは作らない
-  assert.equal(p.openCount, 1);
+  assert.equal(p.windows.length, 1); // 全部非対応のウィンドウは作らない
+  assert.equal(p.openCount, 2);
   assert.equal(p.windows[0].tabs[0].pinned, true);
+  assert.equal(p.windows[0].tabs[1].active, true);
   assert.equal(p.skipCount, 2);
   assert.ok(p.skipped.every((x) => x.reason && x.reason.length > 0));
 });
@@ -275,6 +299,26 @@ test('renameSnapshot: 改名した自動バックアップは auto=false とな�
   assert.equal(target.auto, false);
   const out = TabKeep.pruneSnapshots([target, mk('a2', 20, true), mk('a3', 30, true), mk('a4', 40, true), mk('a5', 50, true)], 3);
   assert.ok(out.some((s) => s.id === 'a1' && s.name === '重要'));
+});
+
+test('formatAutoBackupStatus: 最終確認時刻とエラー表示 (Quota ヒント含む)', () => {
+  const bAt = 1797000000000;
+  const cAt = 1797000600000;
+  const st = TabKeep.formatAutoBackupStatus({
+    lastAutoBackupAt: bAt,
+    lastAutoCheckAt: cAt,
+    lastAutoError: { at: cAt, message: 'QUOTA_BYTES quota exceeded' },
+  });
+  assert.ok(st.label.includes(TabKeep.formatDateTime(bAt)));
+  assert.ok(st.label.includes('最終確認: ' + TabKeep.formatDateTime(cAt)));
+  assert.ok(st.errorText.includes('自動保存に失敗しました'));
+  assert.ok(st.errorText.includes('保存容量'));
+
+  const okSt = TabKeep.formatAutoBackupStatus({ lastAutoBackupAt: bAt, lastAutoCheckAt: bAt, lastAutoError: null });
+  assert.equal(okSt.errorText, '');
+  assert.ok(okSt.label.includes('最終確認: ' + TabKeep.formatDateTime(bAt)));
+  const noCheck = TabKeep.formatAutoBackupStatus({ lastAutoBackupAt: bAt, lastAutoError: null });
+  assert.ok(!noCheck.label.includes('最終確認'));
 });
 
 /* ロック直列化 (#3) */

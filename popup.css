@@ -54,3 +54,4 @@ footer p { color: #3d4558; font-size: 11px; margin: 12px 0 0; }
 footer .feedback { margin-top: 6px; }
 footer .feedback a { color: #2f3480; word-break: break-all; }
 .summary[data-testid="last-backup"] { margin-top: 4px; word-break: break-word; }
+.auto-error { margin: 4px 0 0; color: #b3261e; font-size: 11px; word-break: break-word; }
