@@ -319,7 +319,15 @@ function searchTabs(session, query) {
   session.windows.forEach(function (w, wi) {
     (w.tabs || []).forEach(function (t) {
       if (normalizeText(t.title).indexOf(q) >= 0 || normalizeText(t.url).indexOf(q) >= 0) {
-        hits.push({ windowIndex: wi, title: t.title, url: t.url, internal: !!t.internal, reason: t.reason || null });
+        var cls = classifyUrl(t.url);
+        hits.push({
+          windowIndex: wi,
+          title: t.title,
+          url: t.url,
+          pinned: !!t.pinned,
+          internal: !cls.restorable,
+          reason: cls.restorable ? null : (t.reason || cls.reason)
+        });
       }
     });
   });

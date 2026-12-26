@@ -61,6 +61,6 @@
 - [x] tabkeep.zip（manifest.json がルート、tests含まず）
 - [x] アイコン 128px（zip内）
 - [x] スクリーンショット 1280x800 を1枚（screenshot-1.png）
-- [ ] プライバシーポリシーの公開URL（azally.jp 側へ掲載予定）
+- [x] プライバシーポリシーの公開URL（公開済み）
 - [x] 開発者登録（AZALLYのGoogleアカウントで登録済み）
 - [x] trader / non-trader 宣言（登録時に non-trader で設定済み）

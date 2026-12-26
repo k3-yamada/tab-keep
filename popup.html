@@ -14,6 +14,7 @@
 </header>
 
 <section class="save-box">
+  <label for="nameInput" class="sr-only">スナップショット名</label>
   <input id="nameInput" type="text" placeholder="スナップショット名 (空欄なら日時)" maxlength="100">
   <button id="saveBtn" type="button">今のタブを保存</button>
 </section>
@@ -21,6 +22,7 @@
 <p id="message" class="message" role="status"></p>
 
 <section class="search-box">
+  <label for="searchInput" class="sr-only">タイトル・URL・名前で検索</label>
   <input id="searchInput" type="search" placeholder="タイトル・URL・名前で検索">
   <div id="searchResults" class="search-results"></div>
 </section>

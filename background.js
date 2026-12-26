@@ -66,6 +66,163 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
   }
 });
 
+var RESTORE_BATCH_THRESHOLD = 10;
+var RESTORE_BATCH_SIZE = 8;
+var RESTORE_BATCH_DELAY_MS = 40;
+
+function sleep(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+function formatTabOpenFailure(tab, err) {
+  var msg = err && err.message ? err.message : String(err);
+  if (String(tab.url || '').toLowerCase().indexOf('file:') === 0) {
+    return 'ローカルファイルを開けませんでした (拡張機能の設定で「ファイルの URL へのアクセスを許可する」を有効にしてください): ' + msg;
+  }
+  return 'タブを開けませんでした: ' + msg;
+}
+
+async function openWindowSequentially(pw, activeIndex) {
+  var opened = 0;
+  var failed = [];
+  var windowId = null;
+  for (var k = 0; k < pw.tabs.length; k++) {
+    var tab = pw.tabs[k];
+    var shouldActivate = k === activeIndex;
+    try {
+      if (windowId === null) {
+        var createdWin = await chrome.windows.create({ url: tab.url, focused: false });
+        windowId = createdWin.id;
+        var firstTabs = await chrome.tabs.query({ windowId: windowId });
+        if (firstTabs[0]) {
+          var firstProps = {};
+          if (tab.pinned) firstProps.pinned = true;
+          if (shouldActivate) firstProps.active = true;
+          if (Object.keys(firstProps).length > 0) {
+            try { await chrome.tabs.update(firstTabs[0].id, firstProps); } catch (_) {}
+          }
+        }
+      } else {
+        await chrome.tabs.create({
+          windowId: windowId,
+          url: tab.url,
+          pinned: !!tab.pinned,
+          active: shouldActivate
+        });
+      }
+      opened++;
+    } catch (err) {
+      failed.push({ title: tab.title, url: tab.url, reason: formatTabOpenFailure(tab, err) });
+    }
+  }
+  return { opened: opened, failed: failed };
+}
+
+async function openWindowWithFallback(pw) {
+  var tabsList = Array.isArray(pw && pw.tabs) ? pw.tabs : [];
+  if (tabsList.length === 0) return { opened: 0, failed: [] };
+  var activeIndex = tabsList.findIndex(function (t) { return !!t.active; });
+
+  if (tabsList.length <= RESTORE_BATCH_THRESHOLD) {
+    try {
+      var urls = tabsList.map(function (t) { return t.url; });
+      var win = await chrome.windows.create({ url: urls, focused: false });
+      var createdTabs = await chrome.tabs.query({ windowId: win.id });
+      createdTabs.sort(function (a, b) { return a.index - b.index; });
+      for (var j = 0; j < tabsList.length; j++) {
+        if (!createdTabs[j]) continue;
+        var props = {};
+        if (tabsList[j].pinned) props.pinned = true;
+        if (j === activeIndex) props.active = true;
+        if (Object.keys(props).length > 0) {
+          try { await chrome.tabs.update(createdTabs[j].id, props); } catch (_) {}
+        }
+      }
+      return { opened: tabsList.length, failed: [] };
+    } catch (_) {
+      return openWindowSequentially(pw, activeIndex);
+    }
+  }
+
+  // タブ数が多いウィンドウは先頭バッチでウィンドウ作成し、残りを小バッチに分けて段階的に開く
+  var opened = 0;
+  var failed = [];
+  var windowId = null;
+  var firstBatch = tabsList.slice(0, RESTORE_BATCH_SIZE);
+  try {
+    var batchWin = await chrome.windows.create({
+      url: firstBatch.map(function (t) { return t.url; }),
+      focused: false
+    });
+    windowId = batchWin.id;
+    var firstCreated = await chrome.tabs.query({ windowId: windowId });
+    firstCreated.sort(function (a, b) { return a.index - b.index; });
+    for (var fi = 0; fi < firstBatch.length; fi++) {
+      if (!firstCreated[fi]) continue;
+      var fProps = {};
+      if (firstBatch[fi].pinned) fProps.pinned = true;
+      if (fi === activeIndex) fProps.active = true;
+      if (Object.keys(fProps).length > 0) {
+        try { await chrome.tabs.update(firstCreated[fi].id, fProps); } catch (_) {}
+      }
+    }
+    opened += firstBatch.length;
+  } catch (_) {
+    var firstRes = await openWindowSequentially({ tabs: firstBatch }, activeIndex < firstBatch.length ? activeIndex : -1);
+    opened += firstRes.opened;
+    failed = failed.concat(firstRes.failed);
+    var existing = await chrome.windows.getAll({ populate: false }).catch(function () { return []; });
+    windowId = firstRes.opened > 0 && existing.length > 0 ? existing[existing.length - 1].id : null;
+  }
+
+  for (var start = RESTORE_BATCH_SIZE; start < tabsList.length; start += RESTORE_BATCH_SIZE) {
+    await sleep(RESTORE_BATCH_DELAY_MS);
+    var end = Math.min(start + RESTORE_BATCH_SIZE, tabsList.length);
+    for (var idx = start; idx < end; idx++) {
+      var tab = tabsList[idx];
+      var isAct = idx === activeIndex;
+      try {
+        if (windowId === null) {
+          var w = await chrome.windows.create({ url: tab.url, focused: false });
+          windowId = w.id;
+          var wt = await chrome.tabs.query({ windowId: windowId });
+          if (wt[0]) {
+            var wp = {};
+            if (tab.pinned) wp.pinned = true;
+            if (isAct) wp.active = true;
+            if (Object.keys(wp).length > 0) {
+              try { await chrome.tabs.update(wt[0].id, wp); } catch (_) {}
+            }
+          }
+        } else {
+          await chrome.tabs.create({
+            windowId: windowId,
+            url: tab.url,
+            pinned: !!tab.pinned,
+            active: isAct
+          });
+        }
+        opened++;
+      } catch (err) {
+        failed.push({ title: tab.title, url: tab.url, reason: formatTabOpenFailure(tab, err) });
+      }
+    }
+  }
+  return { opened: opened, failed: failed };
+}
+
+async function executeRestorePlan(plan) {
+  var windows = plan && Array.isArray(plan.windows) ? plan.windows : [];
+  var opened = 0;
+  var failed = [];
+  for (var i = 0; i < windows.length; i++) {
+    var res = await openWindowWithFallback(windows[i]);
+    opened += res.opened;
+    failed = failed.concat(res.failed);
+  }
+  return { opened: opened, failed: failed };
+}
+
 if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
   chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
     if (!msg || typeof msg !== 'object') return false;
@@ -80,6 +237,14 @@ if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
         })
         .catch(function () {
           sendResponse({ lastAutoError: lastAutoErrorMem });
+        });
+      return true;
+    }
+    if (msg.type === 'restorePlan') {
+      executeRestorePlan(msg.plan)
+        .then(function (result) { sendResponse(result); })
+        .catch(function (err) {
+          sendResponse({ opened: 0, failed: [{ title: '(復元処理)', url: '', reason: err && err.message ? err.message : String(err) }] });
         });
       return true;
     }
