@@ -10,6 +10,7 @@
   <h1>消えないタブ TabKeep</h1>
   <p id="currentSummary" class="summary">読み込み中…</p>
   <p id="lastBackup" class="summary" data-testid="last-backup">最終自動バックアップ: 記録なし</p>
+  <p id="autoSaveError" class="auto-error" data-testid="auto-save-error" role="alert" hidden></p>
 </header>
 
 <section class="save-box">
@@ -31,7 +32,7 @@
 </section>
 
 <footer>
-  <p class="retention-note">自動バックアップは最新3件に加え、再起動直前の「前回のセッション」を別枠で直近3回分保持します。chrome:// などの内部ページは復元できません (一覧で理由を表示します)。</p>
+  <p class="retention-note">自動バックアップは最新3件に加え、再起動直前の「前回のセッション」を別枠で直近3回分保持します。javascript: / data: / devtools:// などのページには対応していません (一覧で理由を表示します)。</p>
   <p class="feedback"><a href="https://www.azally.jp/feedback.html" target="_blank" rel="noopener noreferrer" data-testid="feedback-link">ご要望・不具合を送る</a></p>
 </footer>
 

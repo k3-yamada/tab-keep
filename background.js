@@ -6,6 +6,7 @@
  * 内容が前回の自動バックアップと同一 (署名一致) なら保存しない。
  * 復元可能なタブが1件もない構成は自動保存しない。
  * popup / service worker 間の競合は Web Locks API (TabKeep.withSnapshotLock) で防ぐ。
+ * 変化なしでも lastAutoCheckAt を記録し、失敗時は lastAutoError とメモリ変数に残す。
  */
 importScripts('lib.js');
 
@@ -16,6 +17,7 @@ var AUTO_KEEP = 3;
 var PREV_KEEP = 3;
 
 var pendingStartupMark = null;
+var lastAutoErrorMem = null;
 
 function ensureAlarms() {
   chrome.alarms.get(AUTO_ALARM, function (a) {
@@ -64,12 +66,38 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
   }
 });
 
+if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
+  chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+    if (!msg || typeof msg !== 'object') return false;
+    if (msg.type === 'getAutoSaveStatus') {
+      chrome.storage.local.get(['lastAutoBackupAt', 'lastAutoCheckAt', 'lastAutoError'])
+        .then(function (stored) {
+          sendResponse({
+            lastAutoBackupAt: stored.lastAutoBackupAt,
+            lastAutoCheckAt: stored.lastAutoCheckAt,
+            lastAutoError: lastAutoErrorMem || stored.lastAutoError || null
+          });
+        })
+        .catch(function () {
+          sendResponse({ lastAutoError: lastAutoErrorMem });
+        });
+      return true;
+    }
+    return false;
+  });
+}
+
 async function autoSave() {
   try {
     if (pendingStartupMark) await pendingStartupMark;
     var windows = await chrome.windows.getAll({ populate: true });
     var snap = TabKeep.makeSnapshot(windows, { auto: true, name: '自動バックアップ' });
-    if (snap.session.restorableCount === 0) return;
+    var checkedAt = Date.now();
+    if (snap.session.restorableCount === 0) {
+      await chrome.storage.local.set({ lastAutoCheckAt: checkedAt, lastAutoError: null });
+      lastAutoErrorMem = null;
+      return;
+    }
     if (pendingStartupMark) await pendingStartupMark;
 
     await TabKeep.withSnapshotLock(async function () {
@@ -84,18 +112,29 @@ async function autoSave() {
         }).sort(function (a, b) { return b.createdAt - a.createdAt; })[0];
       }
       if (lastAuto && TabKeep.sessionSignature(lastAuto.session) === TabKeep.sessionSignature(snap.session)) {
+        await chrome.storage.local.set({ lastAutoCheckAt: checkedAt, lastAutoError: null });
+        lastAutoErrorMem = null;
         return; // 変化なし
       }
       list.push(snap);
       var pruned = TabKeep.pruneSnapshots(list, AUTO_KEEP, PREV_KEEP);
-      // 自動バックアップが成功したときだけ最終成功時刻を記録（既存データにキーが無くても捏造しない）
       await chrome.storage.local.set({
         snapshots: pruned,
-        lastAutoBackupAt: snap.createdAt
+        lastAutoBackupAt: snap.createdAt,
+        lastAutoCheckAt: checkedAt,
+        lastAutoError: null
       });
+      lastAutoErrorMem = null;
     });
   } catch (e) {
-    // 自動保存の失敗は無言にせず、次回アラームで再試行される (容量超過時はポップアップ側の手動保存でも通知される)
-    console.warn('TabKeep autoSave failed:', e && e.message ? e.message : e);
+    var msg = e && e.message ? String(e.message) : String(e);
+    var errObj = { at: Date.now(), message: msg };
+    lastAutoErrorMem = errObj;
+    console.warn('TabKeep autoSave failed:', msg);
+    try {
+      await chrome.storage.local.set({ lastAutoError: errObj });
+    } catch (_) {
+      // storage 容量超過等でエラー自体も書けない場合はメモリ保持分を getAutoSaveStatus で返す
+    }
   }
 }

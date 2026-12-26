@@ -73,13 +73,29 @@ async function refreshCurrentSummary() {
   var s = TabKeep.serializeSession(windows);
   $('currentSummary').textContent =
     '現在: ' + s.windowCount + ' ウィンドウ / ' + s.tabCount + ' タブ' +
-    (s.internalCount > 0 ? ' (うち内部ページ ' + s.internalCount + ' 件は復元不可)' : '');
+    (s.internalCount > 0 ? ' (うち復元対象外 ' + s.internalCount + ' 件)' : '');
 }
 
 async function refreshLastBackupLabel() {
-  var stored = await chrome.storage.local.get('lastAutoBackupAt');
+  var status = null;
+  if (chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+    try {
+      status = await chrome.runtime.sendMessage({ type: 'getAutoSaveStatus' });
+    } catch (_) {
+      status = null;
+    }
+  }
+  if (!status || typeof status !== 'object') {
+    status = await chrome.storage.local.get(['lastAutoBackupAt', 'lastAutoCheckAt', 'lastAutoError']);
+  }
+  var formatted = TabKeep.formatAutoBackupStatus(status);
   var el = $('lastBackup');
-  if (el) el.textContent = TabKeep.lastBackupLabel(stored.lastAutoBackupAt);
+  if (el) el.textContent = formatted.label;
+  var errEl = $('autoSaveError');
+  if (errEl) {
+    errEl.textContent = formatted.errorText;
+    errEl.hidden = !formatted.errorText;
+  }
 }
 
 /* ============ 保存 ============ */
@@ -95,7 +111,7 @@ $('saveBtn').addEventListener('click', async function () {
     }
     await mutate(function (list) {
       list.unshift(snap);
-      return TabKeep.pruneSnapshots(list, 3);
+      return TabKeep.pruneSnapshots(list, 3, 3);
     });
     $('nameInput').value = '';
     render();
@@ -107,6 +123,70 @@ $('saveBtn').addEventListener('click', async function () {
 });
 
 /* ============ 復元 ============ */
+
+function formatTabOpenFailure(tab, err) {
+  var msg = err && err.message ? err.message : String(err);
+  if (String(tab.url || '').toLowerCase().indexOf('file:') === 0) {
+    return 'ローカルファイルを開けませんでした (拡張機能の設定で「ファイルの URL へのアクセスを許可する」を有効にしてください): ' + msg;
+  }
+  return 'タブを開けませんでした: ' + msg;
+}
+
+async function openWindowWithFallback(pw) {
+  var opened = 0;
+  var failed = [];
+  var urls = pw.tabs.map(function (t) { return t.url; });
+  var activeIndex = pw.tabs.findIndex(function (t) { return !!t.active; });
+  try {
+    var win = await chrome.windows.create({ url: urls, focused: false });
+    var tabs = await chrome.tabs.query({ windowId: win.id });
+    tabs.sort(function (a, b) { return a.index - b.index; });
+    for (var j = 0; j < pw.tabs.length; j++) {
+      if (!tabs[j]) continue;
+      var props = {};
+      if (pw.tabs[j].pinned) props.pinned = true;
+      if (j === activeIndex) props.active = true;
+      if (Object.keys(props).length > 0) {
+        try { await chrome.tabs.update(tabs[j].id, props); } catch (_) {}
+      }
+    }
+    return { opened: pw.tabs.length, failed: failed };
+  } catch (_) {
+    // 1件でも開けない URL が混ざっていると windows.create が全体失敗するため、1件ずつ試行する
+  }
+
+  var windowId = null;
+  for (var k = 0; k < pw.tabs.length; k++) {
+    var tab = pw.tabs[k];
+    var shouldActivate = k === activeIndex;
+    try {
+      if (windowId === null) {
+        var createdWin = await chrome.windows.create({ url: tab.url, focused: false });
+        windowId = createdWin.id;
+        var firstTabs = await chrome.tabs.query({ windowId: windowId });
+        if (firstTabs[0]) {
+          var firstProps = {};
+          if (tab.pinned) firstProps.pinned = true;
+          if (shouldActivate) firstProps.active = true;
+          if (Object.keys(firstProps).length > 0) {
+            try { await chrome.tabs.update(firstTabs[0].id, firstProps); } catch (_) {}
+          }
+        }
+      } else {
+        await chrome.tabs.create({
+          windowId: windowId,
+          url: tab.url,
+          pinned: !!tab.pinned,
+          active: shouldActivate
+        });
+      }
+      opened++;
+    } catch (err) {
+      failed.push({ title: tab.title, url: tab.url, reason: formatTabOpenFailure(tab, err) });
+    }
+  }
+  return { opened: opened, failed: failed };
+}
 
 async function restoreSnapshot(snap) {
   var plan = TabKeep.buildRestorePlan(snap.session);
@@ -126,23 +206,9 @@ async function restoreSnapshot(snap) {
   var opened = 0;
   var failed = [];
   for (var i = 0; i < plan.windows.length; i++) {
-    var pw = plan.windows[i];
-    try {
-      var urls = pw.tabs.map(function (t) { return t.url; });
-      var win = await chrome.windows.create({ url: urls, focused: false });
-      var tabs = await chrome.tabs.query({ windowId: win.id });
-      tabs.sort(function (a, b) { return a.index - b.index; });
-      for (var j = 0; j < pw.tabs.length; j++) {
-        if (pw.tabs[j].pinned && tabs[j]) {
-          await chrome.tabs.update(tabs[j].id, { pinned: true });
-        }
-      }
-      opened += pw.tabs.length;
-    } catch (e) {
-      pw.tabs.forEach(function (t) {
-        failed.push({ title: t.title, url: t.url, reason: 'ウィンドウを開けませんでした: ' + (e && e.message ? e.message : e) });
-      });
-    }
+    var res = await openWindowWithFallback(plan.windows[i]);
+    opened += res.opened;
+    failed = failed.concat(res.failed);
   }
   var notes = [];
   if (opened > 0) notes.push(opened + ' 件のタブを開きました');
@@ -251,7 +317,7 @@ function renderCard(snap) {
 
   var meta = el('p', 'meta',
     TabKeep.formatDateTime(snap.createdAt) + ' / ' + s.windowCount + ' ウィンドウ / ' + s.tabCount + ' タブ' +
-    (s.internalCount > 0 ? ' / 内部ページ ' + s.internalCount + ' 件 (復元不可)' : ''));
+    (s.internalCount > 0 ? ' / 復元対象外 ' + s.internalCount + ' 件' : ''));
   card.appendChild(meta);
 
   var actions = el('div', 'actions');
@@ -366,6 +432,14 @@ function startRename(card, snap) {
     await refreshCurrentSummary();
     await refreshLastBackupLabel();
     render();
+    if (chrome.storage && chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
+      chrome.storage.onChanged.addListener(function (changes, area) {
+        if (area !== 'local') return;
+        if (changes.lastAutoBackupAt || changes.lastAutoCheckAt || changes.lastAutoError) {
+          refreshLastBackupLabel();
+        }
+      });
+    }
   } catch (e) {
     setMessage('読み込みに失敗しました: ' + (e && e.message ? e.message : e), true);
   }

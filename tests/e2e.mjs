@@ -64,20 +64,25 @@ try {
   const saved = await waitFor(pop.cdp, `document.querySelectorAll('#list .card').length === 1`);
   check('保存すると一覧にカードが1件出る', saved);
   const cardText = await pop.cdp.evaluate(`document.querySelector('#list .card').textContent`);
-  check('カードに名前と内部ページ件数が出る', cardText.includes('E2E保存テスト') && cardText.includes('内部ページ'),
+  check('カードに名前と復元対象外件数が出る', cardText.includes('E2E保存テスト') && cardText.includes('復元対象外'),
     cardText.slice(0, 200));
 
   /* 5. 保存データと復元計画を検証する */
   const stored = await pop.cdp.evaluate(`chrome.storage.local.get('snapshots').then(r => r.snapshots)`);
   check('storage にスナップショットが1件ある', Array.isArray(stored) && stored.length === 1);
   const snap = stored[0];
-  const urls = snap.session.windows.flatMap((w) => w.tabs.map((t) => t.url));
+  const tabs = snap.session.windows.flatMap((w) => w.tabs);
+  const urls = tabs.map((t) => t.url);
   check('テストページA/B の URL が保存された', urls.includes(pageA) && urls.includes(pageB), urls.join(','));
-  check('file:// は復元不可として理由が付いている',
-    snap.session.windows.flatMap((w) => w.tabs).filter((t) => t.url.startsWith('file:')).every((t) => t.internal && t.reason));
+  check('file:// は復元対象として分類されている',
+    tabs.filter((t) => t.url.startsWith('file:')).every((t) => !t.internal && t.reason === null),
+    JSON.stringify(tabs.filter((t) => t.url.startsWith('file:'))));
   const plan = await pop.cdp.evaluate(`TabKeep.buildRestorePlan(${JSON.stringify(snap.session)})`);
-  check('復元計画: 開けるのは about:blank のみ、他は理由付きで skipped',
-    plan.openCount === 1 && plan.skipped.length === snap.session.tabCount - 1 &&
+  const expectedOpen = tabs.filter((t) => t.url === 'about:blank' || t.url.startsWith('file:')).length;
+  check('復元計画: about:blank と file:// は開き、chrome-extension:// 等は理由付きで skipped',
+    plan.openCount === expectedOpen &&
+    plan.skipped.length === snap.session.tabCount - expectedOpen &&
+    plan.skipped.length >= 1 &&
     plan.skipped.every((s) => s.reason && s.reason.length > 0),
     JSON.stringify(plan).slice(0, 300));
 
@@ -90,10 +95,10 @@ try {
   const searchText = await pop.cdp.evaluate(`document.getElementById('searchResults').textContent`);
   check('検索でタイトル「りんご」が一致する', searchText.includes('りんご') && searchText.includes('E2E保存テスト'), searchText.slice(0, 200));
 
-  /* 7. タブ一覧の展開 (内部ページの区別表示) */
+  /* 7. タブ一覧の展開 (非対応ページの区別表示) */
   await pop.cdp.evaluate(`[...document.querySelectorAll('#list .card button')].find(b => b.textContent === 'タブ一覧').click()`);
   const listText = await pop.cdp.evaluate(`document.querySelector('#list .card').textContent`);
-  check('タブ一覧に復元不可バッジと理由が出る', listText.includes('復元不可') && listText.includes('開けません'), listText.slice(0, 300));
+  check('タブ一覧に復元不可バッジと理由が出る', listText.includes('復元不可') && listText.includes('対応していません'), listText.slice(0, 300));
 
   /* 8. 名前変更 */
   await pop.cdp.evaluate(`[...document.querySelectorAll('#list .card button')].find(b => b.textContent === '名前変更').click()`);

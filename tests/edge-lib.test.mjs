@@ -70,9 +70,9 @@ test('edge: 特殊文字タイトル (絵文字・引用符・タグ・改行) �
   assert.equal(s.windows[0].tabs[0].title, title);
 });
 
-test('edge: 内部ページが全スキーム混在しても全て理由付きで skipped', () => {
-  const urls = ['chrome://settings/', 'chrome-extension://abc/popup.html', 'devtools://x', 'view-source:https://a.example/',
-    'about:config', 'file:///tmp/a.html', 'data:text/html,hi', 'javascript:void(0)', 'edge://settings/'];
+test('edge: 非対応ページが全スキーム混在しても全て理由付きで skipped', () => {
+  const urls = ['chrome://quit/', 'chrome-extension://abc/popup.html', 'devtools://x', 'view-source:javascript:alert(1)',
+    'about:config', 'data:text/html,hi', 'javascript:void(0)', 'blob:https://example.com/123', 'edge://settings/'];
   const s = TabKeep.serializeSession([win(urls.map((u, i) => tab(u, { index: i })))]);
   assert.equal(s.internalCount, urls.length);
   const p = TabKeep.buildRestorePlan(s);

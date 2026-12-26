@@ -24,8 +24,13 @@ const PORT = 9343;
 const PORT_BROKEN = 9344;
 const WEB = 8791;
 
-/* テスト用 Web ページ (http なら復元可能) */
+/* テスト用 Web ページ (http なら復元可能、/slow は読み込み中タブ pendingUrl 検証用に応答を保留する) */
+const slowResponses = [];
 const server = http.createServer((req, res) => {
+  if (req.url === '/slow') {
+    slowResponses.push(res);
+    return;
+  }
   const name = req.url === '/x' ? 'Xページ' : 'Yページ';
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(`<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><title>${name}</title></head><body>${name}</body></html>`);
@@ -69,9 +74,10 @@ try {
   await waitFor(pop.cdp, `document.getElementById('currentSummary').textContent.includes('タブ')`);
   const seed = await pop.cdp.evaluate(`{
     const session = TabKeep.serializeSession([{ tabs: [
-      { url: 'http://127.0.0.1:${WEB}/x', title: 'Xページ', pinned: true, index: 0 },
-      { url: 'http://127.0.0.1:${WEB}/y', title: 'Yページ', pinned: false, index: 1 },
-      { url: 'chrome://settings/', title: '設定', pinned: false, index: 2 },
+      { url: 'http://127.0.0.1:${WEB}/x', title: 'Xページ', pinned: true, active: false, index: 0 },
+      { url: 'http://127.0.0.1:${WEB}/y', title: 'Yページ', pinned: false, active: true, index: 1 },
+      { url: 'chrome://settings/', title: '設定', pinned: false, active: false, index: 2 },
+      { url: 'devtools://devtools/bundled/inspector.html', title: 'DevTools', pinned: false, active: false, index: 3 },
     ] }]);
     const snap = { id: 'seed1', name: '復元テスト', createdAt: Date.now(), auto: false, session };
     chrome.storage.local.set({ snapshots: [snap], lastAutoBackupAt: 1797000000000 }).then(() => true);
@@ -95,23 +101,31 @@ try {
   const confirmMessage = await pop.cdp.evaluate(`window.__restoreConfirmMessage`);
   check('復元前にウィンドウ数・タブ数・開けないタブ数を確認する',
     confirmMessage.includes('ウィンドウ: 1') &&
-    confirmMessage.includes('タブ: 2') &&
+    confirmMessage.includes('タブ: 3') &&
     confirmMessage.includes('開けないタブ: 1'),
     confirmMessage);
   const restored = await waitFor(pop.cdp, `chrome.tabs.query({}).then(tabs =>
-    tabs.some(t => t.url.includes(':${WEB}/x')) && tabs.some(t => t.url.includes(':${WEB}/y')))`, 60);
-  check('復元で X/Y ページが実際に開いた', restored);
+    tabs.some(t => t.url.includes(':${WEB}/x')) &&
+    tabs.some(t => t.url.includes(':${WEB}/y')) &&
+    tabs.some(t => t.url.startsWith('chrome://settings/')))`, 60);
+  check('復元で X/Y と chrome://settings/ が実際に開いた', restored);
   const pinState = await pop.cdp.evaluate(`chrome.tabs.query({}).then(tabs => {
     const x = tabs.find(t => t.url.includes(':${WEB}/x'));
     const y = tabs.find(t => t.url.includes(':${WEB}/y'));
-    return { xPinned: x && x.pinned, yPinned: y && y.pinned, sameWindow: x && y && x.windowId === y.windowId };
+    const s = tabs.find(t => t.url.startsWith('chrome://settings/'));
+    return {
+      xPinned: x && x.pinned,
+      yPinned: y && y.pinned,
+      yActive: y && y.active,
+      sameWindow: x && y && s && x.windowId === y.windowId && y.windowId === s.windowId
+    };
   })`);
-  check('ピン留めが再現された (X=ピンあり, Y=ピンなし, 同一ウィンドウ)',
-    pinState.xPinned === true && pinState.yPinned === false && pinState.sameWindow === true,
+  check('ピン留めとアクティブタブが再現された (X=ピンあり, Y=ピンなし/active, 同一ウィンドウ)',
+    pinState.xPinned === true && pinState.yPinned === false && pinState.yActive === true && pinState.sameWindow === true,
     JSON.stringify(pinState));
   const msg = await pop.cdp.evaluate(`document.getElementById('message').textContent`);
-  check('復元結果に開けた件数と開けない件数 (内部ページ) が理由付きで出る',
-    msg.includes('2 件のタブを開きました') && msg.includes('1 件は開けませんでした'), msg);
+  check('復元結果に開けた件数と開けない件数が理由付きで出る',
+    msg.includes('3 件のタブを開きました') && msg.includes('1 件は開けませんでした'), msg);
 
   /* 4. 競合: ポップアップ表示中に背景側が自動保存しても、ポップアップの保存で消えない */
   await pop.cdp.evaluate(`chrome.storage.local.get('snapshots').then(r => {
@@ -238,6 +252,87 @@ try {
   check('再起動後に自動保存を4回実行しても前回セッションが残り、復元不可のみは保存しない',
     startupResult.hasPrev === true && startupResult.hasEmptyAuto === false && startupResult.regularAutoCount === 3,
     JSON.stringify(startupResult));
+  /* 9. 復元時の部分失敗フォールバックと chrome://history/・view-source: 復元 (#9) */
+  const partialRestore = await pop.cdp.evaluate(`(async () => {
+    const snap = TabKeep.makeSnapshot([{ tabs: [
+      { url: 'http://127.0.0.1:${WEB}/x', title: 'X-ok', index: 0 },
+      { url: 'https://', title: '壊れたURL', index: 1 },
+      { url: 'chrome://history/', title: '履歴', index: 2 },
+      { url: 'view-source:http://127.0.0.1:${WEB}/y', title: 'ソース', index: 3 },
+    ] }], { id: 'partial1', name: '部分失敗テスト', auto: false });
+    window.confirm = () => true;
+    await restoreSnapshot(snap);
+    const msg = document.getElementById('message').textContent;
+    const tabs = await chrome.tabs.query({});
+    const getUrl = (t) => (t.url || t.pendingUrl || '');
+    return {
+      msg,
+      urls: tabs.map(getUrl),
+      hasX: tabs.some((t) => getUrl(t).includes(':${WEB}/x')),
+      hasHistory: tabs.some((t) => getUrl(t).startsWith('chrome://history/')),
+      hasViewSource: tabs.some((t) => getUrl(t).startsWith('view-source:http://127.0.0.1:${WEB}/y')),
+    };
+  })()`);
+  check('1件開けないURLが混ざっても同一ウィンドウの他タブ (X, history, view-source) が復元される',
+    partialRestore.hasX && partialRestore.hasHistory && partialRestore.hasViewSource &&
+    partialRestore.msg.includes('3 件のタブを開きました') && partialRestore.msg.includes('1 件は開けませんでした'),
+    JSON.stringify(partialRestore));
+
+  /* 10. 読み込み中タブ (pendingUrl) の保存 (#8) */
+  const slowUrl = `http://127.0.0.1:${WEB}/slow`;
+  const slowRes = await pop.cdp.evaluate(`(async () => {
+    const created = await chrome.tabs.create({ url: '${slowUrl}', active: false });
+    await new Promise((r) => setTimeout(r, 300));
+    const current = await chrome.tabs.get(created.id);
+    const s = TabKeep.serializeSession([{ tabs: [current] }]);
+    await chrome.tabs.remove(created.id);
+    return { rawUrl: current.url, rawPending: current.pendingUrl, savedTab: s.windows[0] && s.windows[0].tabs[0] };
+  })()`);
+  check('読み込み中タブが pendingUrl から復元可能 URL として保存される',
+    slowRes.savedTab && slowRes.savedTab.url === slowUrl && slowRes.savedTab.internal === false,
+    JSON.stringify(slowRes));
+
+  /* 11. 自動保存の最終確認時刻と失敗理由の可視化 (#10) */
+  const statusRes = await (async () => {
+    // 変化なしの autoSave() でも lastAutoCheckAt が更新される
+    await pop.cdp.evaluate(`chrome.storage.local.set({ lastAutoBackupAt: 1797000000000, lastAutoCheckAt: 0, lastAutoError: null }).then(() => true)`);
+    await swRace.cdp.evaluate(`(async () => {
+      const orig = chrome.windows.getAll;
+      const snaps = (await chrome.storage.local.get('snapshots')).snapshots || [];
+      const latestAuto = snaps.find((s) => s && s.auto && !s.previousSession);
+      if (latestAuto) {
+        chrome.windows.getAll = async () => latestAuto.session.windows.map((w) => ({ tabs: w.tabs }));
+      }
+      try { await autoSave(); } finally { chrome.windows.getAll = orig; }
+    })()`);
+    await waitFor(pop.cdp, `document.getElementById('lastBackup').textContent.includes('最終確認:')`);
+    const labelWithCheck = await pop.cdp.evaluate(`document.getElementById('lastBackup').textContent`);
+
+    // 失敗時に #autoSaveError に理由が表示される
+    await swRace.cdp.evaluate(`(async () => {
+      const orig = chrome.windows.getAll;
+      chrome.windows.getAll = async () => { throw new Error('simulated QUOTA_BYTES quota exceeded'); };
+      try { await autoSave(); } finally { chrome.windows.getAll = orig; }
+    })()`);
+    await waitFor(pop.cdp, `!document.getElementById('autoSaveError').hidden`);
+    const errText = await pop.cdp.evaluate(`document.getElementById('autoSaveError').textContent`);
+
+    // 次の正常 autoSave() でエラー表示が消える
+    await swRace.cdp.evaluate(`(async () => {
+      const orig = chrome.windows.getAll;
+      chrome.windows.getAll = async () => [{ tabs: [{ url: 'http://127.0.0.1:${WEB}/recovered', title: 'Recovered', index: 0 }] }];
+      try { await autoSave(); } finally { chrome.windows.getAll = orig; }
+    })()`);
+    const cleared = await waitFor(pop.cdp, `document.getElementById('autoSaveError').hidden === true`);
+    return { labelWithCheck, errText, cleared };
+  })();
+  check('変化なしでも最終確認時刻が更新され、失敗時にエラー理由と回復後のクリアが機能する',
+    statusRes.labelWithCheck.includes('最終確認:') &&
+    statusRes.errText.includes('自動保存に失敗しました') &&
+    statusRes.errText.includes('保存容量') &&
+    statusRes.cleared === true,
+    JSON.stringify(statusRes));
+
   swRace.ws.close();
 
   pop.ws.close();
@@ -247,6 +342,9 @@ try {
     console.log('NG - 予期しないエラー', err && err.message ? err.message : err);
   }
 } finally {
+  for (const r of slowResponses) {
+    try { r.destroy(); } catch {}
+  }
   chrome.kill('SIGKILL');
   server.close();
   fs.rmSync(profile, { recursive: true, force: true });
