@@ -31,7 +31,14 @@ jobs:
           node tests/update-0.1.1.test.mjs
 
       - name: Install Chromium for E2E
-        run: npx -y playwright install --with-deps chromium
+        run: |
+          npx -y playwright install --with-deps chromium
+          # ランナーに入っている Google Chrome は --load-extension を受け付けないため、
+          # 環境変数 CHROME_BIN を Playwright の Chromium に向け直す
+          echo "変更前の CHROME_BIN=${CHROME_BIN:-(未設定)}"
+          bin=$(ls "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | tail -n 1)
+          "$bin" --version
+          echo "CHROME_BIN=$bin" >> "$GITHUB_ENV"
 
       - name: Run E2E tests
         run: |

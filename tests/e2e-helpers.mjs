@@ -80,6 +80,7 @@ export async function printLoadDiagnostics(port, proc) {
   const read = (p) => fetch(`http://127.0.0.1:${port}/json/${p}`).then((r) => r.json()).catch((e) => String(e));
   const version = await read('version');
   const targets = await read('list');
+  console.log('診断: 実行ファイル =', proc.spawnfile);
   console.log('診断: browser =', version && version.Browser);
   console.log('診断: targets =', JSON.stringify(Array.isArray(targets) ? targets.map((t) => [t.type, t.url]) : targets));
   console.log('診断: exitCode =', proc.exitCode, 'signal =', proc.signalCode);
