@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify packaging
+        run: |
+          sh ./package.sh
+          rm -f tabkeep.zip
+
+      - name: Run unit tests
+        run: |
+          node tests/lib.test.mjs
+          node tests/edge-lib.test.mjs
+          node tests/update-0.1.1.test.mjs
+
+      - name: Install Chromium for E2E
+        run: npx -y playwright install --with-deps chromium
+
+      - name: Run E2E tests
+        run: |
+          node tests/e2e.mjs
+          node tests/edge-e2e.mjs
