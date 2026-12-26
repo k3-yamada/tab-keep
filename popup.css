@@ -36,7 +36,10 @@ button:disabled { opacity: .45; cursor: default; }
   background: #eef; color: #445; border: 1px solid #ccd;
 }
 .badge.auto { background: #e8f5e9; color: #2e6b34; border-color: #bfe3c4; }
+.badge.prev { background: #e8eefc; color: #243e8b; border-color: #b8c7f0; }
 .badge.internal { background: #fdecea; color: #8c2b26; border-color: #f0c4c1; }
+.broken-box { background: #fff8f6; border: 1px solid #f0c4c1; border-radius: 8px; padding: 8px 10px; }
+.broken-box p { margin: 0 0 6px; color: #6e221d; font-size: 12px; }
 .card .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .tab-list { margin-top: 8px; border-top: 1px solid #eef; padding-top: 6px; }
 .win-label { font-size: 11px; color: #667; margin: 6px 0 2px; }

@@ -129,7 +129,7 @@ try {
   check('背景の自動バックアップがポップアップの保存で消えない', afterRace.includes('auto-bg-1'), JSON.stringify(afterRace));
   check('手動保存も含まれている', afterRace.length >= 3, JSON.stringify(afterRace));
 
-  /* 5. 名前変更で空にすると既定名になる */
+  /* 5. 名前変更で空にすると既定名になり、自動バックアップも手動化される (#5) */
   await pop.cdp.evaluate(`location.reload()`);
   await waitFor(pop.cdp, `[...document.querySelectorAll('#list .card .name')].some(n => n.textContent === '復元テスト')`);
   await pop.cdp.evaluate(`{
@@ -144,6 +144,101 @@ try {
   }`);
   const defaulted = await waitFor(pop.cdp, `[...document.querySelectorAll('#list .card .name')].some(n => n.textContent.startsWith('セッション '))`);
   check('名前を空にして保存すると既定名 (セッション 日時) になる', defaulted);
+
+  /* 6. 読み取れないデータ (null, 壊れたデータ, 未知 schemaVersion) の保持と専用削除 (#6, #7, #12) */
+  await pop.cdp.evaluate(`chrome.storage.local.set({
+    snapshots: [null, { broken: true }, { schemaVersion: 99, id: 'future1', name: '未来形式', createdAt: Date.now(), session: { windows: [] } }]
+  }).then(() => true)`);
+  await pop.cdp.evaluate(`location.reload()`);
+  await waitFor(pop.cdp, `!!document.querySelector('[data-testid="clear-broken-btn"]')`);
+  const emptyHiddenWhenBroken = await pop.cdp.evaluate(`document.getElementById('emptyNote').hidden === true`);
+  check('読み取れないデータのみの場合「まだ保存がありません」は表示しない', emptyHiddenWhenBroken);
+  await pop.cdp.evaluate(`{
+    document.getElementById('nameInput').value = '破損共存テスト';
+    document.getElementById('saveBtn').click();
+  }`);
+  await waitFor(pop.cdp, `document.getElementById('message').textContent.includes('破損共存テスト')`);
+  const afterSaveWithBroken = await pop.cdp.evaluate(`chrome.storage.local.get('snapshots').then(r => ({
+    total: r.snapshots.length,
+    nullCount: r.snapshots.filter(x => x === null).length,
+    future: r.snapshots.some(x => x && x.id === 'future1'),
+    note: document.querySelector('.broken-box p').textContent
+  }))`);
+  check('手動保存後も null・壊れたデータ・未知形式が残る',
+    afterSaveWithBroken.total === 4 && afterSaveWithBroken.nullCount === 1 && afterSaveWithBroken.future &&
+    afterSaveWithBroken.note.includes('3 件'),
+    JSON.stringify(afterSaveWithBroken));
+  // 専用削除ボタンの2段階確認で初めて消える
+  await pop.cdp.evaluate(`document.querySelector('[data-testid="clear-broken-btn"]').click()`);
+  await pop.cdp.evaluate(`document.querySelector('[data-testid="clear-broken-btn"]').click()`);
+  await waitFor(pop.cdp, `!document.querySelector('[data-testid="clear-broken-btn"]')`);
+  const afterClearBroken = await pop.cdp.evaluate(`chrome.storage.local.get('snapshots').then(r => r.snapshots.length)`);
+  check('専用削除ボタンで読み取れないデータのみ削除され正常データは残る', afterClearBroken === 1, String(afterClearBroken));
+
+  /* 7. Web Locks 並行競合テスト: 手動保存と SW の自動保存を20回同時実行 (#3) */
+  const swRace = await connectWs(swTarget.webSocketDebuggerUrl);
+  const raceResult = await (async () => {
+    await pop.cdp.evaluate(`chrome.storage.local.set({ snapshots: [] }).then(() => true)`);
+    const iterations = 20;
+    const manualNames = [];
+    for (let i = 0; i < iterations; i++) {
+      const name = '並行手動_' + i;
+      manualNames.push(name);
+      await Promise.all([
+        pop.cdp.evaluate(`(async () => {
+          const snap = TabKeep.makeSnapshot([{ tabs: [{ url: 'http://127.0.0.1:${WEB}/m${i}', title: 'M${i}', index: 0 }] }],
+            { name: '${name}', auto: false });
+          await mutate((list) => { list.unshift(snap); return TabKeep.pruneSnapshots(list, 3, 3); });
+        })()`),
+        swRace.cdp.evaluate(`(async () => {
+          const orig = chrome.windows.getAll;
+          chrome.windows.getAll = async () => [{ tabs: [{ url: 'http://127.0.0.1:${WEB}/a${i}', title: 'A${i}', index: 0 }] }];
+          try { await autoSave(); } finally { chrome.windows.getAll = orig; }
+        })()`),
+      ]);
+    }
+    const finalList = await pop.cdp.evaluate(`chrome.storage.local.get('snapshots').then(r => r.snapshots || [])`);
+    const missingManual = manualNames.filter((n) => !finalList.some((s) => s && s.name === n));
+    const autoCount = finalList.filter((s) => s && s.auto).length;
+    return { missingManual, autoCount, total: finalList.length };
+  })();
+  check('手動保存と自動保存を20回並行実行しても全手動保存と最新自動保存が残る',
+    raceResult.missingManual.length === 0 && raceResult.autoCount === 3,
+    JSON.stringify(raceResult));
+
+  /* 8. 再起動時の前回セッション保護 & restorableCount === 0 抑止 (#1) */
+  const startupResult = await swRace.cdp.evaluate(`(async () => {
+    const oldAuto = TabKeep.makeSnapshot(
+      [{ tabs: [{ url: 'http://127.0.0.1:${WEB}/old-40', title: 'Old40', index: 0 }] }],
+      { id: 'prev-target', auto: true, name: '自動バックアップ', createdAt: Date.now() - 10000 }
+    );
+    await chrome.storage.local.set({ snapshots: [oldAuto] });
+    await markPreviousSession();
+    const orig = chrome.windows.getAll;
+    try {
+      // 復元不可のみの構成は保存されない
+      chrome.windows.getAll = async () => [{ tabs: [{ url: 'javascript:void(0)', title: 'JS', index: 0 }] }];
+      await autoSave();
+      // 新しい構成を4回自動保存しても prev-target が残る
+      for (let i = 1; i <= 4; i++) {
+        chrome.windows.getAll = async () => [{ tabs: [{ url: 'http://127.0.0.1:${WEB}/restart-' + i, title: 'R' + i, index: 0 }] }];
+        await autoSave();
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    } finally {
+      chrome.windows.getAll = orig;
+    }
+    const snaps = (await chrome.storage.local.get('snapshots')).snapshots || [];
+    return {
+      hasPrev: snaps.some((s) => s.id === 'prev-target' && s.previousSession === true),
+      hasEmptyAuto: snaps.some((s) => s.session.restorableCount === 0),
+      regularAutoCount: snaps.filter((s) => s.auto && !s.previousSession).length,
+    };
+  })()`);
+  check('再起動後に自動保存を4回実行しても前回セッションが残り、復元不可のみは保存しない',
+    startupResult.hasPrev === true && startupResult.hasEmptyAuto === false && startupResult.regularAutoCount === 3,
+    JSON.stringify(startupResult));
+  swRace.ws.close();
 
   pop.ws.close();
 } catch (err) {
