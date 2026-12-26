@@ -5,6 +5,7 @@
 'use strict';
 
 var STORAGE_KEY = 'snapshots';
+var SEARCH_HITS_SHOWN = 20; // 検索結果に出す1スナップショットあたりの行数
 var snapshots = [];       // 正常に読めたスナップショット
 var brokenCount = 0;      // 壊れていて読めなかった件数 (未対応形式を含む)
 var expandedId = null;    // タブ一覧を開いているスナップショット
@@ -204,10 +205,12 @@ function renderSearchResults() {
     showBtn.addEventListener('click', function () {
       expandedId = r.id;
       render();
+      var target = [].find.call($('list').children, function (c) { return c.dataset.snapshotId === r.id; });
+      if (target) target.scrollIntoView({ block: 'start' });
     });
     head.appendChild(showBtn);
     box.appendChild(head);
-    r.hits.slice(0, 20).forEach(function (h) {
+    r.hits.slice(0, SEARCH_HITS_SHOWN).forEach(function (h) {
       var holder = el('div', '');
       var row = el('div', 'hit-row');
       var texts = el('div', 't');
@@ -230,6 +233,9 @@ function renderSearchResults() {
       }
       box.appendChild(holder);
     });
+    if (r.hits.length > SEARCH_HITS_SHOWN) {
+      box.appendChild(el('div', 'hit', 'ほか ' + (r.hits.length - SEARCH_HITS_SHOWN) + ' 件は「タブ一覧」で確認できます。'));
+    }
   });
 }
 
@@ -277,6 +283,7 @@ function render() {
 
 function renderCard(snap) {
   var card = el('div', 'card');
+  if (card.dataset) card.dataset.snapshotId = snap.id;
   var s = snap.session;
   var row = el('div', 'title-row');
   row.appendChild(el('span', 'name', snap.name));
@@ -287,9 +294,11 @@ function renderCard(snap) {
   }
   card.appendChild(row);
 
+  // 旧版で保存したデータも、保存時の判定ではなく現在の判定で数える
+  var skipCount = TabKeep.buildRestorePlan(s).skipCount;
   var meta = el('p', 'meta',
     TabKeep.formatDateTime(snap.createdAt) + ' / ' + s.windowCount + ' ウィンドウ / ' + s.tabCount + ' タブ' +
-    (s.internalCount > 0 ? ' / 復元対象外 ' + s.internalCount + ' 件' : ''));
+    (skipCount > 0 ? ' / 復元対象外 ' + skipCount + ' 件' : ''));
   card.appendChild(meta);
 
   var actions = el('div', 'actions');
@@ -344,13 +353,15 @@ function renderTabList(snap) {
       texts.appendChild(el('span', 'tu', t.url || '(URLなし)'));
       row.appendChild(texts);
       if (t.pinned) row.appendChild(el('span', 'badge', 'ピン'));
-      if (t.internal) {
+      var cls = TabKeep.classifyUrl(t.url);
+      if (!cls.restorable) {
+        var reasonText = t.reason || cls.reason || '';
         row.appendChild(el('span', 'badge internal', '復元不可'));
         var openBtn = el('button', 'sub', '開く');
         openBtn.disabled = true;
-        openBtn.title = t.reason || '';
+        openBtn.title = reasonText;
         row.appendChild(openBtn);
-        var reason = el('div', 'reason', t.reason || '');
+        var reason = el('div', 'reason', reasonText);
         var holder = el('div', '');
         holder.appendChild(row);
         holder.appendChild(reason);

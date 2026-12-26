@@ -321,6 +321,25 @@ test('formatAutoBackupStatus: 最終確認時刻とエラー表示 (Quota ヒン
   assert.ok(!noCheck.label.includes('最終確認'));
 });
 
+test('prune: 自動保存の印が付いた壊れたデータも、件数に数えず残す (#6)', () => {
+  const mk = (id, createdAt) => ({ schemaVersion: 1, id, createdAt, auto: true, session: { windows: [] } });
+  const broken = { id: 'b1', auto: true, createdAt: 1, session: null };
+  const out = TabKeep.pruneSnapshots([broken, mk('a1', 10), mk('a2', 20), mk('a3', 30), mk('a4', 40)], 3, 3);
+  assert.ok(out.includes(broken));
+  assert.deepEqual(out.filter((s) => s !== broken).map((s) => s.id), ['a4', 'a3', 'a2']);
+});
+
+test('hasTabWorthAutoSaving: 新しいタブ・空白・復元不可だけなら false (#1)', () => {
+  const has = (...urls) => TabKeep.hasTabWorthAutoSaving(
+    TabKeep.serializeSession([{ tabs: urls.map((url, index) => ({ url, index })) }]));
+  assert.equal(has('chrome://newtab/'), false);
+  assert.equal(has('chrome://newtab', 'about:blank', 'devtools://x'), false);
+  assert.equal(has('chrome://newtab/', 'https://a.example/'), true);
+  assert.equal(has('chrome://settings/'), true);
+  assert.equal(TabKeep.hasTabWorthAutoSaving(null), false);
+  assert.equal(TabKeep.hasTabWorthAutoSaving({ windows: [null, { tabs: [null] }] }), false);
+});
+
 /* ロック直列化 (#3) */
 await (async () => {
   const order = [];

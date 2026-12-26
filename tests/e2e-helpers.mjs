@@ -4,6 +4,7 @@
  * - CDP 接続・待機ヘルパー
  * - manifest.json の name を照合して TabKeep 本体の service worker を特定する
  */
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,7 +34,60 @@ export function findChrome() {
   return 'chromium';
 }
 
-export async function waitJson(url, tries = 50) {
+/** 拡張を読み込んだ headless Chromium を起動する。標準エラーは失敗時の診断用に末尾だけ保持する */
+export function launchChrome({ port, profile, extension, args = [] }) {
+  const proc = spawn(findChrome(), [
+    '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage', '--no-first-run',
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    `--disable-extensions-except=${extension}`,
+    `--load-extension=${extension}`,
+    ...args,
+    'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  proc.stderrTail = '';
+  proc.stderr.on('data', (d) => { proc.stderrTail = (proc.stderrTail + d).slice(-4000); });
+  proc.on('error', (e) => { proc.stderrTail += String(e); });
+  return proc;
+}
+
+/** Chromium の終了を待つ。待たずにプロファイルを消すと ENOTEMPTY になることがある */
+export async function stopChrome(proc) {
+  if (proc.exitCode === null && proc.signalCode === null) {
+    await new Promise((resolve) => {
+      proc.once('exit', resolve);
+      if (!proc.kill('SIGKILL')) resolve();
+    });
+  }
+}
+
+/**
+ * 一時フォルダを消す。本体の終了後も子プロセスが少しの間書き込むことがあるため、間を空けて再試行する。
+ * 消せなくても検査結果には影響しないので、警告だけを出す。
+ */
+export async function removeDir(dir) {
+  for (let i = 0; i < 20; i++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch { await sleep(200); }
+  }
+  console.warn('一時フォルダを削除できませんでした: ' + dir);
+}
+
+/** 拡張を検出できなかったときの診断情報を出力する */
+export async function printLoadDiagnostics(port, proc) {
+  const read = (p) => fetch(`http://127.0.0.1:${port}/json/${p}`).then((r) => r.json()).catch((e) => String(e));
+  const version = await read('version');
+  const targets = await read('list');
+  console.log('診断: 実行ファイル =', proc.spawnfile);
+  console.log('診断: browser =', version && version.Browser);
+  console.log('診断: targets =', JSON.stringify(Array.isArray(targets) ? targets.map((t) => [t.type, t.url]) : targets));
+  console.log('診断: exitCode =', proc.exitCode, 'signal =', proc.signalCode);
+  console.log('診断: stderr 末尾 =\n' + proc.stderrTail);
+}
+
+export async function waitJson(url, tries = 150) {
   for (let i = 0; i < tries; i++) {
     try {
       const res = await fetch(url);
@@ -106,7 +160,7 @@ export async function waitFor(cdp, expr, tries = 40) {
  * 起動中の拡張 service worker のうち、manifest.name が expectedName に一致するものを返す。
  * 見つからない場合は { extId: null, swTarget: null } を返す。
  */
-export async function findTabKeepExtension(port, expectedName, tries = 35) {
+export async function findTabKeepExtension(port, expectedName, tries = 150) {
   const nonMatching = new Set();
   for (let i = 0; i < tries; i++) {
     const targets = await waitJson(`http://127.0.0.1:${port}/json/list`);
