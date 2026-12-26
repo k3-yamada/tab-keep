@@ -3,12 +3,11 @@
  * タブとして開いて、保存→検索→名前変更→一覧→削除の基本操作と、
  * 復元計画 (開くべきURLとピン留め) を実際に検証する。
  */
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectNew, findChrome, findTabKeepExtension, waitFor, waitJson } from './e2e-helpers.mjs';
+import { connectNew, findTabKeepExtension, launchChrome, printLoadDiagnostics, removeDir, stopChrome, waitFor, waitJson } from './e2e-helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -16,14 +15,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'u
 const PORT = 9341;
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tabkeep-e2e-'));
-const chrome = spawn(findChrome(), [
-  '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
-  `--remote-debugging-port=${PORT}`,
-  `--user-data-dir=${profile}`,
-  `--disable-extensions-except=${root}`,
-  `--load-extension=${root}`,
-  'about:blank',
-], { stdio: 'ignore' });
+const chrome = launchChrome({ port: PORT, profile, extension: root });
 
 let failures = 0;
 function check(name, cond, extra = '') {
@@ -38,6 +30,7 @@ try {
   const { extId } = await findTabKeepExtension(PORT, manifest.name);
   check('TabKeep 拡張機能が読み込まれ service worker が起動した', !!extId, `expected manifest.name=${manifest.name}`);
   if (!extId) {
+    await printLoadDiagnostics(PORT, chrome);
     throw new Error('TabKeep 拡張を読み込めませんでした');
   }
 
@@ -146,8 +139,8 @@ try {
     console.log('NG - 予期しないエラー', err && err.message ? err.message : err);
   }
 } finally {
-  chrome.kill('SIGKILL');
-  fs.rmSync(profile, { recursive: true, force: true });
+  await stopChrome(chrome);
+  await removeDir(profile);
 }
 
 if (failures > 0) {

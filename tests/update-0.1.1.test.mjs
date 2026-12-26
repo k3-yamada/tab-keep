@@ -91,6 +91,7 @@ check('壊れた snapshot は tabs 0', bad && bad.tabs === 0, JSON.stringify(bad
         },
         set: async (obj) => { Object.assign(storageData, obj); },
       },
+      session: { get: async () => ({}), set: async () => {} },
       onChanged: noopEvent(),
     },
   };

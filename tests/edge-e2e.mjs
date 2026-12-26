@@ -9,13 +9,12 @@
  * - 名前変更で空にすると既定名に戻るか
  * - アイコンが欠けた壊れた拡張では内蔵拡張を誤選択せず読み込み失敗を検知できるか
  */
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectNew, connectWs, findChrome, findTabKeepExtension, waitFor, waitJson } from './e2e-helpers.mjs';
+import { connectNew, connectWs, findTabKeepExtension, launchChrome, printLoadDiagnostics, removeDir, stopChrome, waitFor, waitJson } from './e2e-helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -38,14 +37,7 @@ const server = http.createServer((req, res) => {
 await new Promise((r) => server.listen(WEB, '127.0.0.1', r));
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tabkeep-edge-'));
-const chrome = spawn(findChrome(), [
-  '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
-  `--remote-debugging-port=${PORT}`,
-  `--user-data-dir=${profile}`,
-  `--disable-extensions-except=${root}`,
-  `--load-extension=${root}`,
-  'about:blank',
-], { stdio: 'ignore' });
+const chrome = launchChrome({ port: PORT, profile, extension: root });
 
 let passed = 0;
 let failed = 0;
@@ -60,6 +52,7 @@ try {
   const { extId, swTarget } = await findTabKeepExtension(PORT, manifest.name);
   check('TabKeep の service worker が起動した', !!extId, `expected manifest.name=${manifest.name}`);
   if (!extId) {
+    await printLoadDiagnostics(PORT, chrome);
     throw new Error('TabKeep 拡張を読み込めませんでした');
   }
 
@@ -361,6 +354,74 @@ try {
     stagedRes.msg.includes('15 件のタブを開きました'),
     JSON.stringify(stagedRes));
 
+  /* 13. 分割復元の先頭で1件失敗しても、途中で別ウィンドウが開いた場合に残りのタブが混ざらない */
+  const fallbackRes = await swRace.cdp.evaluate(`(async () => {
+    const tabs = Array.from({ length: 12 }, (_, i) => ({
+      url: i === 2 ? 'https://' : 'http://127.0.0.1:${WEB}/fallback-' + i, title: 'F' + i
+    }));
+    const origGetAll = chrome.windows.getAll;
+    const origSleep = sleep;
+    // 先頭バッチの後に利用者が別ウィンドウを開いた状況を作る
+    let extra = null;
+    sleep = async (ms) => {
+      if (!extra) extra = await chrome.windows.create({ url: 'about:blank' });
+      return origSleep(ms);
+    };
+    const origSeq = openWindowSequentially;
+    openWindowSequentially = async (...a) => {
+      const r = await origSeq(...a);
+      if (!extra) extra = await chrome.windows.create({ url: 'about:blank' });
+      return r;
+    };
+    try {
+      const res = await executeRestorePlan({ windows: [{ tabs }] });
+      const opened = (await chrome.tabs.query({})).filter((t) => (t.url || t.pendingUrl || '').includes('/fallback-'));
+      return { opened: res.opened, failed: res.failed.length, tabs: opened.length, windows: new Set(opened.map((t) => t.windowId)).size };
+    } finally {
+      sleep = origSleep;
+      openWindowSequentially = origSeq;
+      chrome.windows.getAll = origGetAll;
+    }
+  })()`);
+  check('分割復元の先頭で1件失敗し、途中で別ウィンドウが開いても、残り11タブが同じウィンドウに開く',
+    fallbackRes.opened === 11 && fallbackRes.failed === 1 && fallbackRes.tabs === 11 && fallbackRes.windows === 1,
+    JSON.stringify(fallbackRes));
+
+  /* 14. 0.1.1 で保存したデータも現在の判定で表示し、検索の打ち切り件数を示す (#9, #12) */
+  const legacyRes = await pop.cdp.evaluate(`(async () => {
+    const legacy = TabKeep.makeSnapshot([{ tabs: [
+      { url: 'https://a.example/', title: 'A', index: 0 },
+      { url: 'chrome://settings/', title: '設定', index: 1 },
+    ] }], { id: 'legacy011', name: '旧版データ', createdAt: 1000 });
+    const old = legacy.session.windows[0].tabs[1];
+    old.internal = true;
+    old.reason = '旧版の理由';
+    legacy.session.internalCount = 1;
+    legacy.session.restorableCount = 1;
+    const many = TabKeep.makeSnapshot([{ tabs: Array.from({ length: 25 }, (_, i) => ({
+      url: 'https://many.example/' + i, title: '大量' + i, index: i })) }], { id: 'many25', name: '25件', createdAt: 2000 });
+    await chrome.storage.local.set({ snapshots: [many, legacy] });
+    await loadSnapshots();
+    expandedId = 'legacy011';
+    document.getElementById('searchInput').value = '大量';
+    render();
+    const card = document.querySelector('[data-snapshot-id="legacy011"]');
+    const more = document.getElementById('searchResults').textContent;
+    const res = {
+      meta: card.querySelector('.meta').textContent,
+      disabled: [...card.querySelectorAll('.tab-list button')].map((b) => b.disabled),
+      rows: document.querySelectorAll('#searchResults .hit-row').length,
+      more: more.includes('ほか 5 件'),
+    };
+    document.getElementById('searchInput').value = '';
+    renderSearchResults();
+    return res;
+  })()`);
+  check('0.1.1 の保存データでも chrome://settings/ を開くボタンが有効で、復元対象外に数えない',
+    !legacyRes.meta.includes('復元対象外') && legacyRes.disabled.length === 2 && legacyRes.disabled.every((d) => d === false),
+    JSON.stringify(legacyRes));
+  check('検索結果が20件を超えると残りの件数を表示する', legacyRes.rows === 20 && legacyRes.more, JSON.stringify(legacyRes));
+
   swRace.ws.close();
 
   pop.ws.close();
@@ -373,9 +434,9 @@ try {
   for (const r of slowResponses) {
     try { r.destroy(); } catch {}
   }
-  chrome.kill('SIGKILL');
+  await stopChrome(chrome);
   server.close();
-  fs.rmSync(profile, { recursive: true, force: true });
+  await removeDir(profile);
 }
 
 /* 6. アイコン欠落で読み込めない複製に対して、内蔵拡張を誤選択せず null を返す */
@@ -383,22 +444,15 @@ const brokenExt = fs.mkdtempSync(path.join(os.tmpdir(), 'tabkeep-broken-ext-'));
 const brokenProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'tabkeep-broken-prof-'));
 fs.cpSync(root, brokenExt, { recursive: true, filter: (src) => !src.includes(`${path.sep}.git`) });
 fs.rmSync(path.join(brokenExt, 'icons', 'icon16.png'), { force: true });
-const brokenChrome = spawn(findChrome(), [
-  '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
-  `--remote-debugging-port=${PORT_BROKEN}`,
-  `--user-data-dir=${brokenProfile}`,
-  `--disable-extensions-except=${brokenExt}`,
-  `--load-extension=${brokenExt}`,
-  'about:blank',
-], { stdio: 'ignore' });
+const brokenChrome = launchChrome({ port: PORT_BROKEN, profile: brokenProfile, extension: brokenExt });
 try {
   await waitJson(`http://127.0.0.1:${PORT_BROKEN}/json/version`);
   const res = await findTabKeepExtension(PORT_BROKEN, manifest.name, 8);
   check('TabKeep を読み込めない場合は内蔵拡張を誤選択せず extId=null を返す', res.extId === null, JSON.stringify(res));
 } finally {
-  brokenChrome.kill('SIGKILL');
-  fs.rmSync(brokenExt, { recursive: true, force: true });
-  fs.rmSync(brokenProfile, { recursive: true, force: true });
+  await stopChrome(brokenChrome);
+  await removeDir(brokenExt);
+  await removeDir(brokenProfile);
 }
 
 console.log(`\nedge-e2e: ${passed} passed, ${failed} failed.`);

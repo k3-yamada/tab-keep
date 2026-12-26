@@ -7,7 +7,7 @@
 
 ## 機能
 - 現在の全ウィンドウ・全タブ (URL、タイトル、ピン留め状態、アクティブタブ、ウィンドウ構成) を名前付きスナップショットとして保存
-- 自動バックアップ: 5分間隔と、タブの変更が落ち着いた後 (30秒デバウンス) に自動保存 (最新3件保持)。さらに再起動直前の「前回のセッション」を別枠で直近3回分保持し、最終確認時刻や失敗理由をポップアップに表示
+- 自動バックアップ: 5分間隔と、タブの変更が落ち着いた後 (30秒デバウンス) に自動保存 (最新3件保持)。新しいタブと空白ページだけの構成は保存しません。さらに、ブラウザの終了前または全ウィンドウを閉じる前の「前回のセッション」を別枠で直近3回分保持し、最終確認時刻や失敗理由をポップアップに表示
 - 読み込み中のタブは `pendingUrl` から行き先 URL を取得して保存
 - スナップショット一覧、タイトル/URL/名前での検索
 - 復元: 開く前にウィンドウ数・タブ数・開けないタブ数を確認し、ウィンドウ構成・ピン留め・アクティブタブを再現して開く。1件開けなくても同じウィンドウの他のタブは失わず続行。個別タブだけを開くことも可能
@@ -29,7 +29,7 @@
 ## 開発
 - 純粋ロジックは `lib.js` (ブラウザでは `window.TabKeep`、Node では `module.exports`)
 - 単体テスト: `node tests/lib.test.mjs` / `node tests/edge-lib.test.mjs` / `node tests/update-0.1.1.test.mjs`
-- E2E (実 Chromium): `node tests/e2e.mjs` / `node tests/edge-e2e.mjs`
+- E2E (実 Chromium): `node tests/e2e.mjs` / `node tests/edge-e2e.mjs` / `node tests/restart-e2e.mjs`
 - スクリーンショット生成: `node tests/screenshot.mjs`
 - 提出用 zip: `./package.sh`
 - アイコン再生成: `python3 icons/generate_icons.py`

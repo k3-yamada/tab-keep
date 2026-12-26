@@ -1,4 +1,4 @@
-# Chromeウェブストア掲載文（消えないタブ TabKeep v0.1.1）
+# Chromeウェブストア掲載文（消えないタブ TabKeep v0.1.2）
 
 ## 名前
 消えないタブ TabKeep

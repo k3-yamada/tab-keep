@@ -223,6 +223,21 @@ function sessionSignature(session) {
   }).join('\n==\n');
 }
 
+/**
+ * 自動保存する価値のあるタブが1件でもあるか。
+ * 新しいタブと空白ページは復元できるが、それだけの構成を保存すると
+ * 自動バックアップの枠を使い、閉じる前のセッションを押し出すため数えない。
+ */
+function hasTabWorthAutoSaving(session) {
+  if (!session || !Array.isArray(session.windows)) return false;
+  return session.windows.some(function (w) {
+    return !!w && Array.isArray(w.tabs) && w.tabs.some(function (t) {
+      if (!t || !classifyUrl(t.url).restorable) return false;
+      return !/^(about:blank|chrome:\/\/newtab)(?:[\/?#]|$)/i.test(String(t.url).trim());
+    });
+  });
+}
+
 function createdAtOf(s) {
   return s && typeof s === 'object' && typeof s.createdAt === 'number' && isFinite(s.createdAt)
     ? s.createdAt
@@ -251,7 +266,7 @@ function pruneSnapshots(snapshots, maxAuto, maxPrev) {
   var autoSeen = 0;
   var prevSeen = 0;
   return list.filter(function (s) {
-    if (!s || typeof s !== 'object' || isUnknownSchemaSnapshot(s)) return true;
+    if (!isValidSnapshot(s)) return true; // 読み取れないデータは件数に数えず、消さない
     if (s.auto && s.previousSession) {
       prevSeen++;
       return prevSeen <= keepPrev;
@@ -492,6 +507,7 @@ var api = {
   serializeSession: serializeSession,
   buildRestorePlan: buildRestorePlan,
   sessionSignature: sessionSignature,
+  hasTabWorthAutoSaving: hasTabWorthAutoSaving,
   pruneSnapshots: pruneSnapshots,
   markLatestAutoAsPreviousSession: markLatestAutoAsPreviousSession,
   withSnapshotLock: withSnapshotLock,

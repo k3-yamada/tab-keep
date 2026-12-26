@@ -37,3 +37,4 @@ jobs:
         run: |
           node tests/e2e.mjs
           node tests/edge-e2e.mjs
+          node tests/restart-e2e.mjs

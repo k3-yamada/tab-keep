@@ -4,12 +4,11 @@
  * ポップアップ画面 (タブ表示) を撮影して store-assets/screenshot-1.png に保存する。
  * サンプルのタイトル・URLはすべて架空のものです。
  */
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectNew, findChrome, findTabKeepExtension, sleep, waitJson } from './e2e-helpers.mjs';
+import { connectNew, findTabKeepExtension, launchChrome, removeDir, sleep, stopChrome, waitJson } from './e2e-helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -17,15 +16,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'u
 const PORT = 9345;
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tabkeep-shot-'));
-const chrome = spawn(findChrome(), [
-  '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
-  '--window-size=1280,800',
-  `--remote-debugging-port=${PORT}`,
-  `--user-data-dir=${profile}`,
-  `--disable-extensions-except=${root}`,
-  `--load-extension=${root}`,
-  'about:blank',
-], { stdio: 'ignore' });
+const chrome = launchChrome({ port: PORT, profile, extension: root, args: ['--window-size=1280,800'] });
 
 try {
   await waitJson(`http://127.0.0.1:${PORT}/json/version`);
@@ -100,6 +91,6 @@ try {
   console.log('wrote', out);
   ws.close();
 } finally {
-  chrome.kill('SIGKILL');
-  fs.rmSync(profile, { recursive: true, force: true });
+  await stopChrome(chrome);
+  await removeDir(profile);
 }

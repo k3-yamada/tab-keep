@@ -2,9 +2,10 @@
  * TabKeep - 自動バックアップ (service worker)
  * - 5分間隔の定期保存
  * - タブの作成/削除/更新、ウィンドウの削除が落ち着いた後の保存 (30秒デバウンス)
- * - 起動時に直前の最新自動バックアップへ「前回のセッション」の印を付け、別枠で直近3回分を保持する
+ * - ブラウザの起動後と、最後の通常ウィンドウを閉じた時に、直前の最新自動バックアップへ
+ *   「前回のセッション」の印を付け、別枠で直近3回分を保持する
  * 内容が前回の自動バックアップと同一 (署名一致) なら保存しない。
- * 復元可能なタブが1件もない構成は自動保存しない。
+ * 復元可能なタブが1件もない構成と、新しいタブ・空白ページだけの構成は自動保存しない。
  * popup / service worker 間の競合は Web Locks API (TabKeep.withSnapshotLock) で防ぐ。
  * 変化なしでも lastAutoCheckAt を記録し、失敗時は lastAutoError とメモリ変数に残す。
  */
@@ -16,7 +17,9 @@ var DEBOUNCE_ALARM = 'tabkeep-change-save';
 var AUTO_KEEP = 3;
 var PREV_KEEP = 3;
 
-var pendingStartupMark = null;
+var SESSION_MARK_KEY = 'previousSessionMarked';
+
+var pendingWindowCloseMark = null;
 var lastAutoErrorMem = null;
 
 function ensureAlarms() {
@@ -33,15 +36,45 @@ function markPreviousSession() {
     if (res.changed) {
       await chrome.storage.local.set({ snapshots: res.snapshots });
     }
-  }).catch(function (e) {
-    console.warn('TabKeep markPreviousSession failed:', e && e.message ? e.message : e);
   });
+}
+
+/**
+ * ブラウザの起動ごとに1回だけ markPreviousSession を行う。
+ * storage.session はブラウザを終了すると消えるため、onStartup より先に
+ * アラームが届いた場合でも、自動保存の前に必ず印を付けられる。
+ */
+var sessionMarkPromise = null;
+function ensurePreviousSessionMarked() {
+  if (!sessionMarkPromise) {
+    sessionMarkPromise = (async function () {
+      var stored = await chrome.storage.session.get(SESSION_MARK_KEY);
+      if (stored[SESSION_MARK_KEY]) return;
+      await markPreviousSession();
+      var done = {};
+      done[SESSION_MARK_KEY] = true;
+      await chrome.storage.session.set(done);
+    })();
+    // 失敗時は次の自動保存でやり直す
+    sessionMarkPromise.catch(function () { sessionMarkPromise = null; });
+  }
+  return sessionMarkPromise;
+}
+
+function warnMarkFailure(e) {
+  console.warn('TabKeep markPreviousSession failed:', e && e.message ? e.message : e);
+}
+
+/** ブラウザを終了せずに全ウィンドウを閉じた場合 (macOS など) も、前回のセッションとして保護する */
+async function markIfLastWindowClosed() {
+  var rest = await chrome.windows.getAll({ windowTypes: ['normal'] });
+  if (rest.length === 0) await markPreviousSession();
 }
 
 chrome.runtime.onInstalled.addListener(ensureAlarms);
 chrome.runtime.onStartup.addListener(function () {
   ensureAlarms();
-  pendingStartupMark = markPreviousSession();
+  ensurePreviousSessionMarked().catch(warnMarkFailure);
 });
 ensureAlarms();
 
@@ -51,7 +84,10 @@ function scheduleDebounce() {
 
 chrome.tabs.onCreated.addListener(scheduleDebounce);
 chrome.tabs.onRemoved.addListener(scheduleDebounce);
-chrome.windows.onRemoved.addListener(scheduleDebounce);
+chrome.windows.onRemoved.addListener(function () {
+  scheduleDebounce();
+  pendingWindowCloseMark = markIfLastWindowClosed().catch(warnMarkFailure);
+});
 if (chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {
   chrome.tabs.onUpdated.addListener(function (_tabId, changeInfo) {
     if (changeInfo && (changeInfo.url || changeInfo.pinned !== undefined)) {
@@ -115,7 +151,7 @@ async function openWindowSequentially(pw, activeIndex) {
       failed.push({ title: tab.title, url: tab.url, reason: formatTabOpenFailure(tab, err) });
     }
   }
-  return { opened: opened, failed: failed };
+  return { opened: opened, failed: failed, windowId: windowId };
 }
 
 async function openWindowWithFallback(pw) {
@@ -171,8 +207,7 @@ async function openWindowWithFallback(pw) {
     var firstRes = await openWindowSequentially({ tabs: firstBatch }, activeIndex < firstBatch.length ? activeIndex : -1);
     opened += firstRes.opened;
     failed = failed.concat(firstRes.failed);
-    var existing = await chrome.windows.getAll({ populate: false }).catch(function () { return []; });
-    windowId = firstRes.opened > 0 && existing.length > 0 ? existing[existing.length - 1].id : null;
+    windowId = firstRes.windowId;
   }
 
   for (var start = RESTORE_BATCH_SIZE; start < tabsList.length; start += RESTORE_BATCH_SIZE) {
@@ -254,16 +289,16 @@ if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
 
 async function autoSave() {
   try {
-    if (pendingStartupMark) await pendingStartupMark;
+    await ensurePreviousSessionMarked();
     var windows = await chrome.windows.getAll({ populate: true });
     var snap = TabKeep.makeSnapshot(windows, { auto: true, name: '自動バックアップ' });
     var checkedAt = Date.now();
-    if (snap.session.restorableCount === 0) {
+    if (!TabKeep.hasTabWorthAutoSaving(snap.session)) {
       await chrome.storage.local.set({ lastAutoCheckAt: checkedAt, lastAutoError: null });
       lastAutoErrorMem = null;
       return;
     }
-    if (pendingStartupMark) await pendingStartupMark;
+    if (pendingWindowCloseMark) await pendingWindowCloseMark;
 
     await TabKeep.withSnapshotLock(async function () {
       var stored = await chrome.storage.local.get(STORAGE_KEY);
