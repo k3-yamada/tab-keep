@@ -213,4 +213,87 @@ test('utf8ByteLength: ASCII と日本語と絵文字', () => {
   assert.equal(TabKeep.utf8ByteLength('😀'), 4);
 });
 
+/* シークレット除外 (#4) */
+test('serialize: incognito ウィンドウとタブを除外する', () => {
+  const s = TabKeep.serializeSession([
+    { id: 1, incognito: true, tabs: [{ url: 'https://secret.example/', title: 'Secret', index: 0 }] },
+    { id: 2, incognito: false, tabs: [
+      { url: 'https://public.example/', title: 'Public', index: 0 },
+      { url: 'https://secret-tab.example/', title: 'SecretTab', incognito: true, index: 1 },
+    ] },
+  ]);
+  assert.equal(s.windowCount, 1);
+  assert.equal(s.tabCount, 1);
+  assert.equal(s.windows[0].tabs[0].url, 'https://public.example/');
+});
+
+/* null / 未知スキーマ版番号 (#6, #7) */
+test('prune: null や未知の schemaVersion が混ざっても例外を投げず保持する', () => {
+  const future = { schemaVersion: 99, id: 'f1', createdAt: 500, auto: true, session: { windows: [] } };
+  const mk = (id, createdAt, auto) => ({ schemaVersion: 1, id, createdAt, auto, session: { windows: [] } });
+  const list = [null, undefined, future, mk('a1', 10, true), mk('a2', 20, true), mk('a3', 30, true), mk('a4', 40, true)];
+  const out = TabKeep.pruneSnapshots(list, 3);
+  assert.ok(out.includes(null));
+  assert.ok(out.includes(undefined));
+  assert.ok(out.some((s) => s && s.id === 'f1'));
+  assert.deepEqual(out.filter((s) => s && s.schemaVersion === 1).map((s) => s.id), ['a4', 'a3', 'a2']);
+  assert.equal(TabKeep.isValidSnapshot(future), false);
+  // schemaVersion 未定義の既存データは有効のまま
+  assert.equal(TabKeep.isValidSnapshot(mk('legacy', 10, false)), true);
+  assert.equal(TabKeep.isValidSnapshot({ id: 'legacy', createdAt: 10, session: { windows: [] } }), true);
+});
+
+/* 前回セッション保護 (#1) */
+test('markLatestAutoAsPreviousSession + prune: 再起動後の自動保存4回でも前回セッションが残る', () => {
+  const mk = (id, createdAt, auto, prev = false) => ({
+    schemaVersion: 1, id, createdAt, auto, ...(prev ? { previousSession: true } : {}), session: { windows: [] },
+  });
+  let list = [mk('old-auto', 100, true)];
+  const marked = TabKeep.markLatestAutoAsPreviousSession(list, 3, 3);
+  assert.equal(marked.changed, true);
+  list = marked.snapshots;
+  for (let i = 1; i <= 4; i++) {
+    list.push(mk('new-' + i, 200 + i * 10, true));
+    list = TabKeep.pruneSnapshots(list, 3, 3);
+  }
+  assert.ok(list.some((s) => s.id === 'old-auto' && s.previousSession === true));
+  assert.deepEqual(list.filter((s) => s.auto && !s.previousSession).map((s) => s.id), ['new-4', 'new-3', 'new-2']);
+});
+
+test('prune: previousSession も最大3回分を保持し、4回目で最古の前回セッションを落とす', () => {
+  const mk = (id, createdAt, prev) => ({ schemaVersion: 1, id, createdAt, auto: true, previousSession: prev, session: { windows: [] } });
+  const out = TabKeep.pruneSnapshots([mk('p1', 1, true), mk('p2', 2, true), mk('p3', 3, true), mk('p4', 4, true)], 3, 3);
+  assert.deepEqual(out.map((s) => s.id), ['p4', 'p3', 'p2']);
+});
+
+/* 改名した自動バックアップの保護 (#5) */
+test('renameSnapshot: 改名した自動バックアップは auto=false となり自動削除されない', () => {
+  const mk = (id, createdAt, auto) => ({ schemaVersion: 1, id, name: '自動バックアップ', createdAt, auto, session: { windows: [] } });
+  const target = mk('a1', 10, true);
+  TabKeep.renameSnapshot(target, '重要');
+  assert.equal(target.name, '重要');
+  assert.equal(target.auto, false);
+  const out = TabKeep.pruneSnapshots([target, mk('a2', 20, true), mk('a3', 30, true), mk('a4', 40, true), mk('a5', 50, true)], 3);
+  assert.ok(out.some((s) => s.id === 'a1' && s.name === '重要'));
+});
+
+/* ロック直列化 (#3) */
+await (async () => {
+  const order = [];
+  await Promise.all([
+    TabKeep.withSnapshotLock(async () => {
+      order.push('start1');
+      await new Promise((r) => setTimeout(r, 30));
+      order.push('end1');
+    }),
+    TabKeep.withSnapshotLock(async () => {
+      order.push('start2');
+      order.push('end2');
+    }),
+  ]);
+  assert.deepEqual(order, ['start1', 'end1', 'start2', 'end2']);
+  passed++;
+  console.log('ok - withSnapshotLock: 並行呼び出しを直列化する');
+})();
+
 console.log(`\nAll ${passed} tests passed.`);

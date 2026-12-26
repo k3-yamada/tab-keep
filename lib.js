@@ -5,6 +5,8 @@
 (function (global) {
 'use strict';
 
+var SCHEMA_VERSION = 1;
+
 /* ============ URL 分類 ============ */
 
 /** 拡張機能からは開けない内部スキームと、その理由 */
@@ -82,8 +84,8 @@ function serializeSession(windows) {
   var outWindows = [];
   var tabCount = 0, restorableCount = 0, internalCount = 0;
   (Array.isArray(windows) ? windows : []).forEach(function (w) {
-    if (!w || !Array.isArray(w.tabs)) return;
-    var tabs = w.tabs.slice().sort(function (a, b) {
+    if (!w || w.incognito || !Array.isArray(w.tabs)) return;
+    var tabs = w.tabs.filter(function (t) { return !(t && t.incognito); }).sort(function (a, b) {
       var ai = typeof (a && a.index) === 'number' ? a.index : 0;
       var bi = typeof (b && b.index) === 'number' ? b.index : 0;
       return ai - bi;
@@ -163,19 +165,86 @@ function sessionSignature(session) {
   }).join('\n==\n');
 }
 
-/** 自動バックアップを最新 maxAuto 件に保ち、手動分はそのまま残す。新しい順に並べ替えて返す。 */
-function pruneSnapshots(snapshots, maxAuto) {
+function createdAtOf(s) {
+  return s && typeof s === 'object' && typeof s.createdAt === 'number' && isFinite(s.createdAt)
+    ? s.createdAt
+    : -Infinity;
+}
+
+function isUnknownSchemaSnapshot(s) {
+  return !!s && typeof s === 'object' &&
+    s.schemaVersion !== undefined && s.schemaVersion !== SCHEMA_VERSION;
+}
+
+/**
+ * 自動バックアップを最新 maxAuto 件、前回セッションの印付き自動バックアップを別枠で最新 maxPrev 件に保つ。
+ * 手動保存・壊れたデータ・未知の schemaVersion データは削除せずそのまま残す。新しい順に並べ替えて返す。
+ */
+function pruneSnapshots(snapshots, maxAuto, maxPrev) {
   var keep = typeof maxAuto === 'number' ? maxAuto : 3;
+  var keepPrev = typeof maxPrev === 'number' ? maxPrev : 3;
   var list = (Array.isArray(snapshots) ? snapshots : []).slice();
-  list.sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
+  list.sort(function (a, b) {
+    var ac = createdAtOf(a);
+    var bc = createdAtOf(b);
+    if (ac === bc) return 0;
+    return bc - ac;
+  });
   var autoSeen = 0;
+  var prevSeen = 0;
   return list.filter(function (s) {
-    if (s && s.auto) {
+    if (!s || typeof s !== 'object' || isUnknownSchemaSnapshot(s)) return true;
+    if (s.auto && s.previousSession) {
+      prevSeen++;
+      return prevSeen <= keepPrev;
+    }
+    if (s.auto) {
       autoSeen++;
       return autoSeen <= keep;
     }
     return true;
   });
+}
+
+/**
+ * 最新の有効な自動バックアップに previousSession: true の印を付け、別枠の上限を適用する。
+ */
+function markLatestAutoAsPreviousSession(snapshots, maxAuto, maxPrev) {
+  var list = Array.isArray(snapshots) ? snapshots : [];
+  var bestIndex = -1;
+  var bestCreatedAt = -Infinity;
+  for (var i = 0; i < list.length; i++) {
+    var s = list[i];
+    if (!isValidSnapshot(s) || !s.auto) continue;
+    if (s.createdAt > bestCreatedAt) {
+      bestCreatedAt = s.createdAt;
+      bestIndex = i;
+    }
+  }
+  if (bestIndex < 0 || list[bestIndex].previousSession) {
+    return { changed: false, snapshots: list.slice() };
+  }
+  var updated = list.slice();
+  updated[bestIndex] = Object.assign({}, list[bestIndex], { previousSession: true });
+  return {
+    changed: true,
+    snapshots: pruneSnapshots(updated, maxAuto, maxPrev)
+  };
+}
+
+var fallbackLockChain = Promise.resolve();
+
+/**
+ * スナップショット読み書きの排他制御。
+ * ブラウザ環境では Web Locks API で popup / service worker 間を直列化する。
+ */
+function withSnapshotLock(fn) {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request('tabkeep-snapshots', fn);
+  }
+  var run = fallbackLockChain.then(fn, fn);
+  fallbackLockChain = run.then(function () {}, function () {});
+  return run;
 }
 
 /* ============ 検索 ============ */
@@ -237,26 +306,41 @@ function makeId(createdAt, suffix) {
 
 /**
  * スナップショットを作る。
- * opts: { id, createdAt, auto, name }
+ * opts: { id, createdAt, auto, name, previousSession }
  */
 function makeSnapshot(windows, opts) {
   opts = opts || {};
   var createdAt = typeof opts.createdAt === 'number' ? opts.createdAt : Date.now();
   var session = serializeSession(windows);
-  return {
+  var snap = {
+    schemaVersion: SCHEMA_VERSION,
     id: opts.id || makeId(createdAt, Math.random().toString(36).slice(2)),
     name: sanitizeName(opts.name, createdAt),
     createdAt: createdAt,
     auto: !!opts.auto,
     session: session
   };
+  if (opts.previousSession) snap.previousSession = true;
+  return snap;
+}
+
+/**
+ * スナップショット名を変更し、手動保存として扱う (自動バックアップのローテーション対象から外す)。
+ */
+function renameSnapshot(snap, rawName) {
+  if (!snap || typeof snap !== 'object') return snap;
+  snap.name = sanitizeName(rawName, snap.createdAt);
+  snap.auto = false;
+  delete snap.previousSession;
+  return snap;
 }
 
 /** 保存データがスナップショットとして最低限の形をしているか */
 function isValidSnapshot(s) {
   return !!s && typeof s === 'object' &&
+    !isUnknownSchemaSnapshot(s) &&
     typeof s.id === 'string' && s.id !== '' &&
-    typeof s.createdAt === 'number' &&
+    typeof s.createdAt === 'number' && isFinite(s.createdAt) &&
     !!s.session && Array.isArray(s.session.windows);
 }
 
@@ -304,11 +388,14 @@ function lastBackupLabel(ts) {
 }
 
 var api = {
+  SCHEMA_VERSION: SCHEMA_VERSION,
   classifyUrl: classifyUrl,
   serializeSession: serializeSession,
   buildRestorePlan: buildRestorePlan,
   sessionSignature: sessionSignature,
   pruneSnapshots: pruneSnapshots,
+  markLatestAutoAsPreviousSession: markLatestAutoAsPreviousSession,
+  withSnapshotLock: withSnapshotLock,
   normalizeText: normalizeText,
   searchTabs: searchTabs,
   searchInSnapshots: searchInSnapshots,
@@ -316,6 +403,7 @@ var api = {
   sanitizeName: sanitizeName,
   makeId: makeId,
   makeSnapshot: makeSnapshot,
+  renameSnapshot: renameSnapshot,
   isValidSnapshot: isValidSnapshot,
   utf8ByteLength: utf8ByteLength,
   snapshotBytes: snapshotBytes,

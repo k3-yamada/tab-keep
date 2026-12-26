@@ -6,9 +6,10 @@
 
 var STORAGE_KEY = 'snapshots';
 var snapshots = [];       // 正常に読めたスナップショット
-var brokenCount = 0;      // 壊れていて読めなかった件数
+var brokenCount = 0;      // 壊れていて読めなかった件数 (未対応形式を含む)
 var expandedId = null;    // タブ一覧を開いているスナップショット
 var confirmDeleteId = null;
+var confirmClearBroken = false;
 
 var $ = function (id) { return document.getElementById(id); };
 
@@ -31,22 +32,40 @@ async function loadSnapshots() {
 }
 
 /**
- * 保存系の操作は、必ず最新の storage を読み直してから行う。
+ * 保存系の操作は、必ずロック内で最新の storage を読み直してから行う。
  * ポップアップ表示中に背景の自動バックアップが保存されても、
  * 古いメモリ上の一覧で上書きして消してしまわないため。
+ * 読み取れないデータ (壊れたデータや未知の版番号) もそのまま残して書き戻す。
  */
 async function mutate(fn) {
-  var stored = await chrome.storage.local.get(STORAGE_KEY);
-  var raw = Array.isArray(stored[STORAGE_KEY]) ? stored[STORAGE_KEY] : [];
-  var valid = [];
-  brokenCount = 0;
-  raw.forEach(function (s) {
-    if (TabKeep.isValidSnapshot(s)) valid.push(s);
-    else brokenCount++;
+  return TabKeep.withSnapshotLock(async function () {
+    var stored = await chrome.storage.local.get(STORAGE_KEY);
+    var raw = Array.isArray(stored[STORAGE_KEY]) ? stored[STORAGE_KEY] : [];
+    var valid = [];
+    var unreadable = [];
+    raw.forEach(function (s) {
+      if (TabKeep.isValidSnapshot(s)) valid.push(s);
+      else unreadable.push(s);
+    });
+    var nextValid = fn(valid);
+    var nextAll = nextValid.concat(unreadable);
+    await chrome.storage.local.set({ snapshots: nextAll });
+    brokenCount = unreadable.length;
+    snapshots = nextValid.slice().sort(function (a, b) { return b.createdAt - a.createdAt; });
   });
-  var next = fn(valid);
-  await chrome.storage.local.set({ snapshots: next });
-  snapshots = next.slice().sort(function (a, b) { return b.createdAt - a.createdAt; });
+}
+
+async function clearBrokenSnapshots() {
+  return TabKeep.withSnapshotLock(async function () {
+    var stored = await chrome.storage.local.get(STORAGE_KEY);
+    var raw = Array.isArray(stored[STORAGE_KEY]) ? stored[STORAGE_KEY] : [];
+    var valid = raw.filter(function (s) { return TabKeep.isValidSnapshot(s); });
+    var removed = raw.length - valid.length;
+    await chrome.storage.local.set({ snapshots: valid });
+    brokenCount = 0;
+    snapshots = valid.slice().sort(function (a, b) { return b.createdAt - a.createdAt; });
+    return removed;
+  });
 }
 
 async function refreshCurrentSummary() {
@@ -191,11 +210,30 @@ function el(tag, cls, text) {
 function render() {
   var list = $('list');
   list.textContent = '';
-  $('emptyNote').hidden = snapshots.length > 0;
+  $('emptyNote').hidden = snapshots.length > 0 || brokenCount > 0;
   snapshots.forEach(function (snap) { list.appendChild(renderCard(snap)); });
   if (brokenCount > 0) {
-    var note = el('p', 'empty', '読み取れない保存データが ' + brokenCount + ' 件あります (壊れているため表示できません)。');
-    list.appendChild(note);
+    var box = el('div', 'broken-box');
+    box.appendChild(el('p', '', '読み取れない保存データが ' + brokenCount + ' 件あります (壊れているか未対応の形式のため表示できません。通常の保存・削除では消えません)。'));
+    var clearBtn = el('button', 'danger', confirmClearBroken ? '本当に削除する' : '読み取れないデータを削除');
+    clearBtn.setAttribute('data-testid', 'clear-broken-btn');
+    clearBtn.addEventListener('click', async function () {
+      if (!confirmClearBroken) {
+        confirmClearBroken = true;
+        render();
+        return;
+      }
+      confirmClearBroken = false;
+      try {
+        var removed = await clearBrokenSnapshots();
+        setMessage('読み取れないデータを ' + removed + ' 件削除しました。');
+      } catch (e) {
+        setMessage('削除の保存に失敗しました: ' + (e && e.message ? e.message : e), true);
+      }
+      render();
+    });
+    box.appendChild(clearBtn);
+    list.appendChild(box);
   }
 }
 
@@ -204,7 +242,11 @@ function renderCard(snap) {
   var s = snap.session;
   var row = el('div', 'title-row');
   row.appendChild(el('span', 'name', snap.name));
-  if (snap.auto) row.appendChild(el('span', 'badge auto', '自動'));
+  if (snap.auto && snap.previousSession) {
+    row.appendChild(el('span', 'badge prev', '前回のセッション'));
+  } else if (snap.auto) {
+    row.appendChild(el('span', 'badge auto', '自動'));
+  }
   card.appendChild(row);
 
   var meta = el('p', 'meta',
@@ -299,10 +341,10 @@ function startRename(card, snap) {
     try {
       await mutate(function (list) {
         var target = list.find(function (x) { return x.id === snap.id; });
-        if (target) target.name = newName;
+        if (target) TabKeep.renameSnapshot(target, newName);
         return list;
       });
-      snap.name = newName;
+      TabKeep.renameSnapshot(snap, newName);
       setMessage('名前を変更しました: ' + newName);
     } catch (e) {
       setMessage('名前変更の保存に失敗しました: ' + (e && e.message ? e.message : e), true);
